@@ -1,6 +1,6 @@
 # Week 1 plan: schema and routes
 
-**Status:** #2 (missed-call text-back) is built and tested locally against simulated Twilio and Supabase. It is **waiting on the real ngrok test** ([`ngrok-test.md`](ngrok-test.md)) before #3–#5 get built. The schema is written as a migration but not applied to any Supabase project yet.
+**Status:** #2 (missed-call text-back) is built and tested locally against simulated Twilio and Supabase. It is **waiting on the real ngrok test** ([`ngrok-test.md`](ngrok-test.md)) before #3–#5 get built. The schema is applied to the Supabase project **Phone Automations** (`ehuzkynfvsoisxlidczv`), and its security advisor reports no issues.
 
 Scope (week 1 only):
 
@@ -12,7 +12,11 @@ Scope (week 1 only):
 
 ## Schema
 
-One migration: [`supabase/migrations/20261204120000_initial_schema.sql`](../supabase/migrations/20261204120000_initial_schema.sql). Phone numbers are E.164 everywhere (`+19125551234`), enforced by a check constraint.
+Two migrations in [`supabase/migrations/`](../supabase/migrations/):
+- `initial_schema` creates the tables;
+- `move_rls_helper_to_private_schema` moves the row-level-security helper out of the public API, after Supabase's security advisor flagged it.
+
+Phone numbers are E.164 everywhere (`+19125551234`), enforced by a check constraint.
 
 ### `clients`: one row per business
 

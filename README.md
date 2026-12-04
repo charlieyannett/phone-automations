@@ -38,7 +38,7 @@ Fill in `.env.local` (it is gitignored; never commit real secrets):
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Twilio Console → Account Info (home page) |
 | `PUBLIC_BASE_URL` | Optional. Your ngrok URL locally; your production domain on Vercel if signature checks fail |
 
-Apply the database schema: paste `supabase/migrations/20261204120000_initial_schema.sql` into the Supabase SQL editor, or with the Supabase CLI linked to your project:
+**Database:** the schema is already applied to the Supabase project **Phone Automations** (`ehuzkynfvsoisxlidczv`, us-east-1). The file names in `supabase/migrations/` match that project's migration history. To set up a fresh project instead, run the files in order in the Supabase SQL editor, or with the Supabase CLI linked to that project:
 
 ```bash
 npx supabase db push

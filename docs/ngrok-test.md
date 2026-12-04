@@ -21,7 +21,7 @@ npm install
 cp .env.example .env.local
 ```
 
-Fill in the Supabase and Twilio values in `.env.local` (README → Local setup). Apply the migration in the Supabase SQL editor, then add a test client:
+Fill in the Supabase and Twilio values in `.env.local` (README → Local setup). The Supabase values come from the **Phone Automations** project, where the schema is already applied. Then add a test client in that project's SQL editor:
 
 ```sql
 insert into public.clients (business_name, owner_cell, twilio_number, google_review_link)
