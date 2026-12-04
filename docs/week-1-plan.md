@@ -1,73 +1,126 @@
-# Week 1 plan: schema, file structure, build order
+# Week 1 plan: schema and routes
 
-Status: **step 2 (missed-call text-back) is built and tested.** Step 1 (schema) is written as a migration but not yet applied to any Supabase project. Steps 3–5 are designed below but not built.
+**Status:** #2 (missed-call text-back) is built and tested locally against simulated Twilio and Supabase. It is **waiting on the real ngrok test** ([`ngrok-test.md`](ngrok-test.md)) before #3–#5 get built. The schema is written as a migration but not applied to any Supabase project yet.
+
+Scope (week 1 only):
+
+1. Clients table
+2. Missed-call text-back (no answer, busy, or voicemail → text the caller)
+3. Instant lead reply from a website form
+4. Owner `DONE <phone>` → review request
+5. Log every call and text; STOP/HELP opt-outs
 
 ## Schema
 
-One migration: `supabase/migrations/20261204120000_initial_schema.sql`. Phone numbers are E.164 everywhere (`+19125551234`), enforced by a check constraint.
+One migration: [`supabase/migrations/20261204120000_initial_schema.sql`](../supabase/migrations/20261204120000_initial_schema.sql). Phone numbers are E.164 everywhere (`+19125551234`), enforced by a check constraint.
 
-| Table | Purpose | Key columns |
+### `clients`: one row per business
+
+| Column | Notes |
+| --- | --- |
+| `id` | uuid; used in `/api/leads/[clientId]` |
+| `business_name` | |
+| `owner_cell` | E.164; calls forward here; only this number may send `DONE` |
+| `twilio_number` | E.164, unique; how inbound calls and texts find their client |
+| `google_review_link` | used by the `DONE` review request |
+| `templates` | jsonb of per-client overrides; defaults live in `src/lib/templates.ts` |
+| `ring_timeout_seconds` | default 20 |
+| `screen_calls` | default **true**: owner presses 1 to accept, so voicemail counts as missed (see below) |
+| `timezone` | for reports |
+| `active` | false = calls still forward and get logged, but no automated texts |
+
+### `events`: every call and text, for reports
+
+`client_id`, `type`, `contact_phone`, `twilio_sid`, `status`, `body`, `metadata`, `created_at`.
+
+| `type` | Written by |
+| --- | --- |
+| `call.inbound` | every call (#2) |
+| `call.owner_accepted` | owner pressed 1 (#2) |
+| `call.answered` / `call.missed` | one per call, enforced by a unique index (#2) |
+| `sms.outbound` | every text we send; `metadata.purpose` = `missed_call_textback`, `lead_reply`, `review_request`, `help_reply` |
+| `sms.suppressed` | a text we chose not to send; `metadata.reason` says why |
+| `sms.inbound` | every text received (#4/#5) |
+| `lead.received` | website form (#3); name and message in `metadata` |
+| `command.received` | owner `DONE` (#4) |
+| `optout.stop` / `optout.start` / `optout.help` | keywords (#5) |
+| `system.error` | anything a human should look at |
+
+Delivery status (`queued` → `sent` → `delivered` / `undelivered`) is written back onto the `sms.outbound` row by `/api/twilio/sms/status`.
+
+### `opt_outs`: per-client STOP list
+
+Primary key `(client_id, phone)`, plus `keyword` and `created_at`. Every send path checks it first.
+
+### `client_members`: dashboard access (later)
+
+Maps Supabase auth users to clients. Only used by RLS today.
+
+### Row-level security
+
+On for every table. Members can **read** their own clients' rows. Only the service role (the server) can write. I verified this on Postgres 16:
+- a member sees only their client's events;
+- a non-member and `anon` see nothing;
+- `authenticated` inserts, updates and deletes are refused.
+
+## Routes
+
+| Route | For | Status |
 | --- | --- | --- |
-| `clients` | One row per business | `business_name`, `owner_cell`, `twilio_number` (unique), `google_review_link`, `templates` (jsonb overrides), `ring_timeout_seconds` (default 20), `screen_calls`, `timezone`, `active` |
-| `client_members` | Which Supabase auth users can read a client's data (future owner dashboard) | `client_id`, `user_id`, `role` |
-| `events` | Append-only log for reports: calls, texts, leads, commands, opt-outs, errors | `client_id`, `type` (checked list), `contact_phone`, `twilio_sid`, `status`, `body`, `metadata` |
-| `opt_outs` | Per-client STOP list | PK `(client_id, phone)` |
-| `quote_followups` | Day 2/5/9 sequences (step 4) | `client_id`, `customer_phone`, `status`, `steps_sent`, `next_send_at`; one `active` row per customer |
+| `POST /api/twilio/voice` | Number → "A call comes in". Rings the owner's cell for 20s, with screening | ✅ #2 |
+| `POST /api/twilio/voice/screen` | Owner hears "Call for {business}. Press 1 to accept." | ✅ #2 |
+| `POST /api/twilio/voice/screen-result` | Records the owner's key press | ✅ #2 |
+| `POST /api/twilio/voice/dial-status` | `<Dial action>`: answered or missed → text-back | ✅ #2 |
+| `POST /api/twilio/voice/status` | Number → "Call status changes". Safety net when the caller hangs up while it's ringing | ✅ #2 |
+| `POST /api/twilio/sms/status` | Delivery status for texts we send | ✅ #2 |
+| `POST /api/leads/[clientId]` | Website form webhook → text the lead | #3 |
+| `POST /api/twilio/sms` | Number → "A message comes in": STOP/START/HELP, owner `DONE`, customer replies | #4, #5 |
 
-Design choices:
+Every `/api/twilio/*` route validates `X-Twilio-Signature` and fails closed.
 
-- **Leads live in `events`** (`type = 'lead.received'`, name/message in `metadata`), as you specified. If you later want a CRM-style lead list with statuses, that becomes its own table.
-- **Templates are a jsonb map** on `clients`. Defaults are in `src/lib/templates.ts`; a client only stores the keys they've customized. Missing placeholders render blank, so a customer never sees `{name}`.
-- **One outcome per call** is enforced by a partial unique index (`events_one_call_outcome`). The handler records the outcome *before* texting, so duplicate webhooks can't double-text.
-- **RLS is on for every table.** Members can `select` their own clients' rows; nobody but the service role can write. Verified against Postgres 16: a member sees only their client's events, a non-member and `anon` see zero rows, and `authenticated` inserts/updates/deletes are refused.
+### #2: how "missed" is decided
 
-## File structure
+1. Inbound call → `<Dial timeout="20" answerOnBridge>` to the owner's cell, showing the caller's real number.
+2. With screening on, the owner must press 1. **Voicemail can't press 1**, so a call the owner's voicemail picks up counts as missed. This is how the "voicemail" case in the spec is handled.
+3. `dial-status` gets `DialCallStatus`. Answered means `completed` **and** (screening off, or the owner pressed 1). Everything else is missed: `no-answer`, `busy` (owner declined), `failed`, `canceled`, voicemail, and any status we don't recognize.
+4. If the caller hangs up while it's still ringing and Twilio doesn't call `dial-status`, the number's call-status callback asks Twilio's API whether the owner's leg was answered, then runs the same handler.
+5. Before texting, the outcome is written to `events`, guarded by a unique index on the call. A duplicate webhook can't send a second text.
+6. No text (logged as `sms.suppressed` with a reason) when the client is inactive, the caller ID is withheld or not a US number, the caller is the owner, the caller is opted out, or they already got a missed-call text in the last 12 hours.
 
-```
-supabase/migrations/20261204120000_initial_schema.sql   ✅
-src/
-  app/api/
-    twilio/
-      voice/route.ts                 ✅ inbound call → ring owner's cell (TwiML <Dial>)
-      voice/dial-status/route.ts     ✅ <Dial action>: answered vs missed → text back
-      voice/status/route.ts          ✅ "call status changes" safety net
-      voice/screen/route.ts          ✅ optional "press 1 to accept" for the owner
-      voice/screen-result/route.ts   ✅
-      sms/status/route.ts            ✅ delivery status for texts we send
-      sms/route.ts                   ⏳ step 4/5: inbound texts (STOP/START/HELP, owner commands, customer replies)
-    leads/[clientId]/route.ts        ⏳ step 3: website form → text lead + owner
-    cron/quote-followups/route.ts    ⏳ step 4: Vercel Cron, sends due follow-ups
-  lib/
-    env.ts, phone.ts, templates.ts, validation.ts        ✅
-    supabase/admin.ts, server.ts                         ✅ (patterns from lchs-web-app)
-    twilio/client.ts, send-sms.ts, webhook.ts, twiml.ts, calls.ts   ✅
-    clients/repository.ts, types.ts                      ✅
-    events/log.ts, types.ts                              ✅
-    compliance/opt-outs.ts                               ✅  (keywords.ts ⏳ step 5)
-    calls/forward.ts, outcome.ts, missed-call.ts, deps.ts   ✅
-    sms/delivery-status.ts                               ✅
-    commands/parse.ts                                    ⏳ step 4
-    quotes/followups.ts                                  ⏳ step 4
-  test/                                                  ✅ 73 tests
-vercel.json                                              ⏳ step 4 (cron)
-```
+**Screening tradeoff:** the owner presses 1 on every business call. The alternative is Twilio's answering-machine detection on the owner's leg (the SDK supports `machineDetection` on `<Number>`). That needs no key press, but it adds a few seconds before connecting, costs extra per call, and I couldn't verify how it behaves inside `<Dial>` from here. Screening is deterministic, so it's the default. A client can turn it off and rely on the 20s timeout beating their carrier's voicemail.
 
-## How step 2 decides "missed"
+### #3: `POST /api/leads/[clientId]`
 
-1. `voice` returns `<Dial timeout=20 action=/dial-status answerOnBridge>` to the owner's cell, showing the real caller's number.
-2. `dial-status` gets `DialCallStatus`. Only `completed` (owner leg connected) counts as answered; `no-answer`, `busy`, `failed`, `canceled`, and anything unrecognized count as missed.
-3. With `screen_calls` on, the owner must also press 1. This catches the owner's carrier voicemail picking up, which would otherwise look "answered".
-4. `status` (the number's call-status callback) is a safety net. If a call ends with no outcome recorded, it asks Twilio's API whether the forwarded leg was answered and runs the same handler. Both paths share the one-outcome-per-call index, so at most one text goes out.
-5. Before texting, the handler skips the text (and logs `sms.suppressed` with a reason) when the client is inactive, the caller ID is withheld or not a US number, the caller is the owner, the caller is opted out, or we already texted them in the last 12 hours.
+- Body: `{ name, phone, message }` (JSON or form-encoded), validated with zod.
+- CORS for the client's website, a honeypot field, and a per-IP rate limit (pattern from lchs-web-app `src/lib/rate-limit.ts`).
+- Unknown `clientId` → 404. Inactive client → logged, no text.
+- Checks the opt-out list, texts the lead from the client's number (`lead_reply` template plus the opt-out line), then logs `lead.received` and `sms.outbound`.
+- Your earlier spec also texted the owner a summary; this one doesn't, so it's left out. It's a two-line addition if you want it back.
 
-## Steps 3–5 (designed, not built)
+### #4 and #5: `POST /api/twilio/sms`
 
-- **Step 3, `POST /api/leads/[clientId]`:** zod-validated `{name, phone, message}`, CORS for the client's website, honeypot field and rate limit (pattern from lchs-web-app). It texts the lead (`lead_reply` template + opt-out line) and texts the owner a summary, then logs `lead.received` plus both `sms.outbound` events. Opt-out list is checked first.
-- **Step 4, inbound SMS router** (`/api/twilio/sms`), in this order: (1) compliance keywords, (2) if `From` is the owner's cell, parse `DONE <number>` / `QUOTE <number>`, (3) otherwise it's a customer reply, which stops any active quote sequence. Commands from any other number are ignored as commands. Follow-ups are sent by a Vercel Cron job hitting `/api/cron/quote-followups` (bearer `CRON_SECRET`), only inside 9am–8pm in the client's timezone.
-- **Step 5:** STOP-family keywords insert into `opt_outs`, START-family delete; HELP replies with the client's help text. Every send path checks `opt_outs` (step 2 already does).
+The client is found by the `To` number, `sms.inbound` is logged, then handling goes in this order:
 
-## Open questions for you
+1. **Compliance keywords** (whole message, case-insensitive):
+   - STOP / STOPALL / UNSUBSCRIBE / CANCEL / END / QUIT → add to `opt_outs`. No reply from us; the carrier and Twilio send the confirmation.
+   - START / UNSTOP / YES → remove from `opt_outs`.
+   - HELP / INFO → reply with the client's `help` template (business name and how to opt out).
+2. **Owner commands**, only when `From` is the client's `owner_cell`: `DONE 9125551234` sends that customer the `review_request` template with `{review_link}`, then confirms to the owner. It's skipped (and the owner is told) if the customer is opted out or the client has no review link. A `DONE` from any other number is treated as an ordinary message.
+3. **Anything else** is a customer message: logged only, for now (see open question 1).
 
-1. **Customer replies.** When a caller replies to the missed-call text ("yes, I need a quote"), who sees it? The spec doesn't say. I'd suggest forwarding every customer text to the owner's cell as `(912) 555-1234: <message>`. The owner then calls or texts the customer back from their own phone, or later uses a `REPLY <number> <msg>` command so their cell stays private. Without this, replies go nowhere.
-2. **Inactive clients.** Right now `active = false` still forwards calls, logs them, and only turns off automated texts. Should inactive instead mean "stop forwarding" too?
-3. **Twilio account layout.** Week 1 assumes one Twilio account with a number per client. For billing separation you could move each client to a Twilio subaccount later; the code would then need the subaccount's auth token for signature checks.
+Twilio has its own STOP/HELP handling on long codes. How it interacts with ours is in the open questions.
+
+### Vapi (later, not week 1)
+
+Reuse the lchs-web-app `/api/vapi/lead` pattern:
+- a shared secret in `x-vapi-secret` (or `Authorization: Bearer`), checked with `timingSafeEqual` before any work;
+- handle `tool-calls` (`save_lead`) and `end-of-call-report` as a fallback, deduplicated by call id in `events`;
+- plus a one-shot `scripts/configure-vapi.mjs`.
+
+For multiple clients, the route becomes `/api/vapi/[clientId]` or maps Vapi's phone number id to a client.
+
+## Open questions
+
+1. **Customer replies.** When a caller answers the missed-call text, who sees it? I'd forward customer texts to the owner's cell as `(912) 555-1234: <message>`, so the conversation doesn't die in the logs.
+2. **STOP/HELP double replies.** On US long codes Twilio usually auto-replies to STOP/HELP itself. If we also reply to HELP, the customer may get two messages. I couldn't check Twilio's docs from the build sandbox; the ngrok test should send `HELP` once to see what arrives (step 7 in `ngrok-test.md`).
+3. **Inactive clients.** Should `active = false` also stop forwarding calls? Today it only stops texts.

@@ -9,7 +9,9 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "twilio:configure": "node --env-file=.env.local scripts/configure-twilio-number.mjs",
+    "check:setup": "node --env-file=.env.local scripts/check-setup.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.10.3",

@@ -1,5 +1,5 @@
 -- ============================================================
--- Week 1 schema: multi-tenant lead automation
+-- Week 1 schema: multi-client lead automation
 --
 -- Every webhook and API route uses the service-role client, which
 -- bypasses RLS. RLS is still enabled on every table so the anon key
@@ -46,9 +46,10 @@ create table public.clients (
   -- Keep it shorter than the owner's carrier voicemail pickup (usually 25-30s).
   ring_timeout_seconds smallint not null default 20 check (ring_timeout_seconds between 5 and 60),
   -- When true the owner hears "press 1 to accept" before being connected,
-  -- so a call that goes to the owner's voicemail still counts as missed.
-  screen_calls boolean not null default false,
-  -- IANA zone, used to keep quote follow-ups inside daytime hours.
+  -- so a call that goes to the owner's voicemail counts as missed (voicemail
+  -- can't press 1). On by default because voicemail must trigger a text.
+  screen_calls boolean not null default true,
+  -- IANA zone, for reports and any future time-of-day sending rules.
   timezone text not null default 'America/New_York',
   -- false = calls still forward, but no automated texts are sent.
   active boolean not null default true,
@@ -90,9 +91,7 @@ create table public.events (
     'sms.outbound',          -- any text we sent (metadata.purpose says why)
     'sms.suppressed',        -- a text we decided not to send (metadata.reason)
     'lead.received',         -- website form lead (step 3)
-    'command.received',      -- owner DONE / QUOTE command (step 4)
-    'quote.started',         -- quote follow-up sequence started (step 4)
-    'quote.stopped',         -- sequence ended: replied / completed / opted out (step 4)
+    'command.received',      -- owner DONE command (step 4)
     'optout.stop',           -- STOP keyword (step 5)
     'optout.start',          -- START keyword (step 5)
     'optout.help',           -- HELP keyword (step 5)
@@ -130,36 +129,6 @@ create table public.opt_outs (
 );
 
 -- ------------------------------------------------------------
--- quote_followups: day 2 / 5 / 9 sequences started by "QUOTE <number>"
--- (step 4; created now so the whole week-1 schema lands in one migration)
--- ------------------------------------------------------------
-create table public.quote_followups (
-  id uuid primary key default gen_random_uuid(),
-  client_id uuid not null references public.clients (id) on delete cascade,
-  customer_phone text not null check (public.is_e164(customer_phone)),
-  status text not null default 'active'
-    check (status in ('active', 'replied', 'completed', 'cancelled', 'opted_out')),
-  steps_sent smallint not null default 0 check (steps_sent between 0 and 3),
-  next_send_at timestamptz,
-  started_at timestamptz not null default now(),
-  stopped_at timestamptz,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-
-create unique index quote_followups_one_active
-  on public.quote_followups (client_id, customer_phone)
-  where status = 'active';
-
-create index quote_followups_due_idx
-  on public.quote_followups (next_send_at)
-  where status = 'active';
-
-create trigger quote_followups_set_updated_at
-  before update on public.quote_followups
-  for each row execute function public.set_updated_at();
-
--- ------------------------------------------------------------
 -- Row-level security
 -- ------------------------------------------------------------
 create or replace function public.is_client_member(target_client_id uuid)
@@ -180,7 +149,6 @@ alter table public.clients enable row level security;
 alter table public.client_members enable row level security;
 alter table public.events enable row level security;
 alter table public.opt_outs enable row level security;
-alter table public.quote_followups enable row level security;
 
 create policy "clients_select_member"
   on public.clients for select
@@ -199,10 +167,5 @@ create policy "events_select_member"
 
 create policy "opt_outs_select_member"
   on public.opt_outs for select
-  to authenticated
-  using (public.is_client_member(client_id));
-
-create policy "quote_followups_select_member"
-  on public.quote_followups for select
   to authenticated
   using (public.is_client_member(client_id));
