@@ -31,7 +31,7 @@ where contact_phone = '+1CUSTOMERPHONE'
 | 3 | Customer texts `HELP` | The help text with the business number | `sms.inbound`, `optout.help`, `sms.outbound` (`help_reply`) |
 | 4 | Customer texts `STOP` | **One** "you're unsubscribed" text, or Twilio's own; never two | `sms.inbound`, `optout.stop`, `sms.outbound` (`stop_confirmation`). Note whether it's `delivered` or `failed` with `21610`; that tells us whether Twilio's own STOP handling is on for this number |
 | 5 | Reset only the `lead_reply` row, then post the lead again | Nothing | `lead.received`, `sms.suppressed` (`reason` = `opted_out`) |
-| 6 | Customer texts `START` | "you're subscribed to texts again" | `optout.start`, `opt_outs` row gone |
+| 6 | Customer texts `START` | "you're subscribed to texts again. Msg frequency varies…" | `optout.start`, `opt_outs` row gone |
 | 7 | **From the owner's cell**, text `DONE` + the customer number | The review request with the review link | `sms.inbound`, `command.received` (`status` = `sent`), `sms.outbound` (`review_request`), then `sms.outbound` (`owner_notice`) to the owner |
 | 8 | Owner texts `DONE 123` | Nothing | `command.received` (`status` = `invalid_number`), and an `owner_notice` explaining the format |
 | 9 | Customer texts "Can you come Tuesday?" | Nothing. The **owner** gets "Text from (…): Can you come Tuesday? …" | `sms.inbound`, `sms.outbound` (`customer_forward`) to the owner |

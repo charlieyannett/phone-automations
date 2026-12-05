@@ -23,7 +23,8 @@ export const DEFAULT_TEMPLATES = {
   // Replies to compliance keywords (#5). These already explain STOP/START.
   help: "{business_name}: reply here with any question or call us at {business_phone}. Msg & data rates may apply. Reply STOP to opt out.",
   stop_confirmation: "{business_name}: you're unsubscribed and won't get more texts from us. Reply START to resubscribe.",
-  start_confirmation: "{business_name}: you're subscribed to texts again. Reply HELP for help, STOP to opt out.",
+  start_confirmation:
+    "{business_name}: you're subscribed to texts again. Msg frequency varies. Msg & data rates may apply. Reply HELP for help, STOP to opt out.",
 } as const;
 
 export type TemplateKey = keyof typeof DEFAULT_TEMPLATES;
