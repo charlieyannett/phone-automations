@@ -5,6 +5,7 @@
  *
  *   A call comes in     -> {PUBLIC_BASE_URL}/api/twilio/voice          (POST)
  *   Call status changes -> {PUBLIC_BASE_URL}/api/twilio/voice/status   (POST)
+ *   A message comes in  -> {PUBLIC_BASE_URL}/api/twilio/sms            (POST)
  *
  * Usage (reads TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, PUBLIC_BASE_URL from .env.local):
  *   npm run twilio:configure -- +19125550199
@@ -40,6 +41,8 @@ const desired = {
   voiceMethod: "POST",
   statusCallback: `${baseUrl}/api/twilio/voice/status`,
   statusCallbackMethod: "POST",
+  smsUrl: `${baseUrl}/api/twilio/sms`,
+  smsMethod: "POST",
 };
 
 console.log(`\n${incoming.phoneNumber} (${incoming.friendlyName})`);
@@ -52,6 +55,12 @@ if (incoming.voiceApplicationSid) {
   console.warn(
     `\n⚠️  This number uses TwiML App ${incoming.voiceApplicationSid}, which overrides the voice URL.` +
       "\n   Remove it in the console (Voice Configuration -> Configure with: Webhook) or calls won't reach this app.",
+  );
+}
+if (incoming.smsApplicationSid) {
+  console.warn(
+    `\n⚠️  This number uses TwiML App ${incoming.smsApplicationSid} for messaging, which overrides the SMS URL.` +
+      "\n   Remove it in the console (Messaging Configuration -> Webhook) or texts won't reach this app.",
   );
 }
 if (incoming.trunkSid) {

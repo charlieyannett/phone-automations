@@ -3,7 +3,7 @@ import type { Client } from "@/lib/clients/types";
 /**
  * Default message templates. A client overrides any of them by setting the
  * same key in clients.templates. Placeholders: {business_name},
- * {review_link}, {name}, {phone}, {message}. Unknown or empty placeholders
+ * {business_phone}, {review_link}, {name}, {phone}, {message}. Unknown or empty placeholders
  * render as an empty string, so a customer never sees "{name}".
  */
 export const DEFAULT_TEMPLATES = {
@@ -15,11 +15,22 @@ export const DEFAULT_TEMPLATES = {
   missed_call_voice_no_text: "Sorry, we can't get to the phone right now. Please try us again shortly.",
   // What the owner hears on a screened call.
   screen_prompt: "Call for {business_name}. Press 1 to accept.",
+  // SMS to someone who filled in the client's website form (#3).
+  lead_reply: "Hi {name}, thanks for contacting {business_name}! We got your message and will get back to you shortly.",
+  // SMS to a customer after the owner texts DONE <phone> (#4).
+  review_request:
+    "Thanks for choosing {business_name}! If you have a minute, we'd really appreciate a quick review: {review_link}",
+  // Replies to compliance keywords (#5). These already explain STOP/START.
+  help: "{business_name}: reply here with any question or call us at {business_phone}. Msg & data rates may apply. Reply STOP to opt out.",
+  stop_confirmation: "{business_name}: you're unsubscribed and won't get more texts from us. Reply START to resubscribe.",
+  start_confirmation: "{business_name}: you're subscribed to texts again. Reply HELP for help, STOP to opt out.",
 } as const;
 
 export type TemplateKey = keyof typeof DEFAULT_TEMPLATES;
 
-export type TemplateVars = Partial<Record<"business_name" | "review_link" | "name" | "phone" | "message", string | null>>;
+export type TemplateVars = Partial<
+  Record<"business_name" | "business_phone" | "review_link" | "name" | "phone" | "message", string | null>
+>;
 
 export function getTemplate(client: Pick<Client, "templates">, key: TemplateKey): string {
   const override = client.templates?.[key];

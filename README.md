@@ -2,7 +2,11 @@
 
 Multi-client lead automation for local service businesses: missed-call text-back, instant lead replies, owner text commands, and SMS compliance. Next.js (App Router, v16) on Vercel, Supabase (Postgres + auth), Twilio (voice + SMS).
 
-**What works today:** missed-call text-back (week 1, #2), tested locally against simulated Twilio and Supabase. **Next: the real-call test in [`docs/ngrok-test.md`](docs/ngrok-test.md).** The schema and routes for all of week 1 are planned in [`docs/week-1-plan.md`](docs/week-1-plan.md); #3–#5 aren't built yet.
+**What works today:** all of week 1 ([`docs/week-1-plan.md`](docs/week-1-plan.md)).
+- **#2 missed-call text-back** passed the real-call test ([results](docs/ngrok-test-results.md)).
+- **#3 website lead reply**, **#4 owner `DONE <phone>` → review request** and **#5 STOP/START/HELP** are covered by unit tests and a live smoke test. Their real-text checklist is [`docs/sms-test.md`](docs/sms-test.md).
+
+**Before real customers can get texts**, US carriers need A2P 10DLC (or toll-free) registration approved. Until then, texts to outside phones fail with `30034` (step 4 below).
 
 ## How missed-call text-back works
 
@@ -19,6 +23,44 @@ Caller ──► client's Twilio number ──► /api/twilio/voice
 ```
 
 The caller is **not** texted if they're on the client's opt-out list, the caller ID is withheld or non-US, the caller is the owner, the client is inactive, or they already got a missed-call text in the last 12 hours. Each of these is logged as `sms.suppressed` with a reason. See [`docs/week-1-plan.md`](docs/week-1-plan.md) for the full decision logic.
+
+## Website lead reply (#3)
+
+Point the client's website form at `POST https://YOUR_DOMAIN/api/leads/<client id>`. It accepts JSON or ordinary form fields:
+
+| Field | |
+| --- | --- |
+| `phone` | required; a US/Canada number in any common format |
+| `name` | optional; the text greets them by first name |
+| `message` | optional; saved with the lead |
+| `website` | **honeypot**: hide this field with CSS. Bots fill it in; posts with it are silently dropped |
+
+The lead is logged (`lead.received`) and gets the `lead_reply` text from the client's number right away. It answers `{"ok":true}`, or `{"ok":false,"error":"…"}` with a 400 the form can show. Abuse limits:
+- 5 posts per IP per 10 minutes, per server instance;
+- one lead reply per phone number per 12 hours;
+- the opt-out list.
+
+Any website may post (CORS `*`), because the form lives on each client's own site.
+
+```js
+await fetch("https://YOUR_DOMAIN/api/leads/CLIENT_ID", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ name, phone, message }),
+});
+```
+
+## Texts in (#4, #5)
+
+Everything texted to a client's number is logged as `sms.inbound`, then handled in this order:
+
+1. **STOP** (also STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT, OPTOUT, REVOKE). The number goes on the client's opt-out list and gets one confirmation. Every send path checks this list. **START**/UNSTOP, or YES from someone who is opted out, removes them. **HELP**/INFO replies with the business name and number. A keyword only counts when it's the whole message, so "stop by at 3" is just a message.
+2. **`DONE <phone>` from the owner's cell** texts that customer the `review_request` (with the client's `google_review_link`), then confirms to the owner. The owner is told instead when:
+   - the number can't be read;
+   - there's no review link;
+   - the customer opted out;
+   - the customer already got a request in the last 30 days.
+3. **Anything else** is only logged for now. Nobody is notified of customer replies yet; see the open question in the week-1 plan.
 
 ## Local setup
 
@@ -79,14 +121,18 @@ values (
 
 Optional per-client settings: `ring_timeout_seconds` (default 20), `screen_calls` (default true, see "Voicemail" below), `active` (false = calls still forward, no automated texts).
 
-Template keys you can override: `missed_call`, `missed_call_voice`, `missed_call_voice_no_text`, `screen_prompt`. Placeholders: `{business_name}`, `{review_link}`. First-contact texts automatically get "Reply STOP to opt out." unless the template already mentions STOP.
+Template keys you can override (defaults in [`src/lib/templates.ts`](src/lib/templates.ts)):
+- calls: `missed_call`, `missed_call_voice`, `missed_call_voice_no_text`, `screen_prompt`;
+- texts: `lead_reply`, `review_request`, `help`, `stop_confirmation`, `start_confirmation`.
+
+Placeholders: `{business_name}`, `{business_phone}`, `{review_link}`, `{name}` (the lead's first name), `{message}`. Missed-call, lead and review texts automatically get "Reply STOP to opt out." unless the template already mentions STOP.
 
 ## Twilio console setup (per client)
 
 Do this once per client. `YOUR_DOMAIN` is your Vercel production domain, e.g. `leads.example.com`.
 
 1. **Buy a number.** Phone Numbers → Manage → Buy a number. Pick a local number in the client's area code with **Voice** and **SMS** capability.
-2. **Point voice at the app.** `npm run twilio:configure -- +1TWILIONUMBER` sets the two webhooks below from `PUBLIC_BASE_URL`. To do it by hand instead: Phone Numbers → Manage → Active numbers → click the number → **Voice Configuration**:
+2. **Point voice at the app.** `npm run twilio:configure -- +1TWILIONUMBER` sets the two voice webhooks below and the messaging webhook in step 3 from `PUBLIC_BASE_URL`. To do it by hand instead: Phone Numbers → Manage → Active numbers → click the number → **Voice Configuration**:
    - **Configure with:** Webhook, TwiML Bin, Function, Studio Flow or Proxy Service. Choose **Webhook**.
    - **A call comes in:** Webhook → `https://YOUR_DOMAIN/api/twilio/voice` → HTTP **POST**
    - **Primary handler fails:** a TwiML Bin that rings the owner directly, so calls still get through if the app or database is down. Create it under TwiML Bins with:
@@ -96,7 +142,7 @@ Do this once per client. `YOUR_DOMAIN` is your Vercel production domain, e.g. `l
      (use the owner's cell), then select it here.
    - **Call status changes:** `https://YOUR_DOMAIN/api/twilio/voice/status` → HTTP **POST**. Don't skip this. It's the safety net that texts callers who hang up while it's still ringing.
    - Save.
-3. **Messaging (later).** "A message comes in" will point to `https://YOUR_DOMAIN/api/twilio/sms` once steps 4–5 are built; that route doesn't exist yet. Outbound texts already report delivery to `/api/twilio/sms/status` automatically.
+3. **Point messaging at the app.** `npm run twilio:configure` sets this too. By hand: **Messaging Configuration → A message comes in:** Webhook → `https://YOUR_DOMAIN/api/twilio/sms` → HTTP **POST**. Outbound texts report delivery to `/api/twilio/sms/status` on their own.
 4. **Register for A2P 10DLC before going live.** US carriers block or filter texts from unregistered 10-digit numbers. In the Console: Messaging → Regulatory Compliance (A2P 10DLC). Because you send on behalf of several businesses, each client is normally registered as its own brand with its own campaign and Messaging Service, and you add the client's number to that service. If you attach a number to a Messaging Service, check whether that service's *Integration* settings override the number's incoming-message webhook. Registration takes days to weeks, so start early.
 5. **Insert the client row** (above) with this number as `twilio_number`.
 6. **Check, then test:** `npm run check:setup -- +1TWILIONUMBER` verifies everything without placing a call. Then follow [`docs/ngrok-test.md`](docs/ngrok-test.md).
@@ -111,7 +157,7 @@ If a client doesn't want to press 1, set `screen_calls = false`. Then keep `ring
 
 ## Local testing with real calls
 
-Step-by-step in [`docs/ngrok-test.md`](docs/ngrok-test.md). In short:
+Step-by-step in [`docs/ngrok-test.md`](docs/ngrok-test.md) (calls) and [`docs/sms-test.md`](docs/sms-test.md) (texts). With only one phone, `npm run test:call` and `npm run test:text` let a second Twilio number play the customer. In short:
 
 ```bash
 ngrok http 3000

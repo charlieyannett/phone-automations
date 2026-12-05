@@ -15,3 +15,8 @@ export function hangupTwiml() {
   response.hangup();
   return response;
 }
+
+/** Empty messaging TwiML: we send replies through the REST API so every one is logged. */
+export function emptyMessagingTwiml() {
+  return new twilio.twiml.MessagingResponse();
+}

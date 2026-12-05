@@ -102,12 +102,14 @@ if (env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN) {
       const expect = [
         ["voiceUrl", `${baseUrl}/api/twilio/voice`],
         ["statusCallback", `${baseUrl}/api/twilio/voice/status`],
+        ["smsUrl", `${baseUrl}/api/twilio/sms`],
       ];
       for (const [field, value] of expect) {
         if (incoming[field] === value) ok(`${field} -> ${value}`);
         else bad(`${field} is "${incoming[field] || ""}", expected ${value}`, `npm run twilio:configure -- ${number}`);
       }
       if (incoming.voiceApplicationSid) bad("a TwiML App is attached and overrides the voice URL");
+      if (incoming.smsApplicationSid) bad("a TwiML App is attached and overrides the SMS URL");
       if (!incoming.voiceFallbackUrl) warn("no 'Primary handler fails' fallback (optional for testing, set it before go-live)");
     }
   } catch (error) {
@@ -125,13 +127,15 @@ if (baseUrl) {
     if (home.ok) ok(`GET / -> ${home.status}`);
     else bad(`GET / -> ${home.status}`, "is `npm run dev` running and ngrok pointed at port 3000?");
 
-    const unsigned = await fetch(`${baseUrl}/api/twilio/voice`, {
-      method: "POST",
-      headers: { ...headers, "content-type": "application/x-www-form-urlencoded" },
-      body: "To=%2B10000000000",
-    });
-    if (unsigned.status === 403) ok("unsigned webhook rejected with 403");
-    else bad(`unsigned webhook returned ${unsigned.status}, expected 403`);
+    for (const route of ["/api/twilio/voice", "/api/twilio/sms"]) {
+      const unsigned = await fetch(`${baseUrl}${route}`, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/x-www-form-urlencoded" },
+        body: "To=%2B10000000000",
+      });
+      if (unsigned.status === 403) ok(`unsigned ${route} rejected with 403`);
+      else bad(`unsigned ${route} returned ${unsigned.status}, expected 403`);
+    }
 
     if (clientRow && env.TWILIO_AUTH_TOKEN) {
       // A signed request to the screening route: read-only, proves signature

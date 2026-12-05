@@ -1,6 +1,9 @@
 # Week 1 plan: schema and routes
 
-**Status:** #2 (missed-call text-back) is built and tested locally against simulated Twilio and Supabase. It is **waiting on the real ngrok test** ([`ngrok-test.md`](ngrok-test.md)) before #3–#5 get built. The schema is applied to the Supabase project **Phone Automations** (`ehuzkynfvsoisxlidczv`), and its security advisor reports no issues.
+**Status (2026-12-05):** all five are built.
+- #2 passed the real-call test ([results](ngrok-test-results.md)).
+- #3–#5 pass unit tests and a live smoke test against Supabase and Twilio. Their real-text checklist is [`sms-test.md`](sms-test.md).
+- Where the build differs from this plan, it's marked **Built:** below. The schema is applied to the Supabase project **Phone Automations** (`ehuzkynfvsoisxlidczv`), and its security advisor reports no issues.
 
 Scope (week 1 only):
 
@@ -77,8 +80,8 @@ On for every table. Members can **read** their own clients' rows. Only the servi
 | `POST /api/twilio/voice/dial-status` | `<Dial action>`: answered or missed → text-back | ✅ #2 |
 | `POST /api/twilio/voice/status` | Number → "Call status changes". Safety net when the caller hangs up while it's ringing | ✅ #2 |
 | `POST /api/twilio/sms/status` | Delivery status for texts we send | ✅ #2 |
-| `POST /api/leads/[clientId]` | Website form webhook → text the lead | #3 |
-| `POST /api/twilio/sms` | Number → "A message comes in": STOP/START/HELP, owner `DONE`, customer replies | #4, #5 |
+| `POST /api/leads/[clientId]` | Website form webhook → text the lead | ✅ #3 |
+| `POST /api/twilio/sms` | Number → "A message comes in": STOP/START/HELP, owner `DONE`, customer replies | ✅ #4, #5 |
 
 Every `/api/twilio/*` route validates `X-Twilio-Signature` and fails closed.
 
@@ -101,6 +104,12 @@ Every `/api/twilio/*` route validates `X-Twilio-Signature` and fails closed.
 - Checks the opt-out list, texts the lead from the client's number (`lead_reply` template plus the opt-out line), then logs `lead.received` and `sms.outbound`.
 - Your earlier spec also texted the owner a summary; this one doesn't, so it's left out. It's a two-line addition if you want it back.
 
+**Built:**
+- CORS is `*`, not per-client origins. There's no column for a client's website, and CORS doesn't stop non-browser abuse anyway.
+- The rate limit is 5 posts per IP per 10 minutes. It's in memory, so it counts per server instance.
+- Each number gets at most one lead reply per 12 hours.
+- Suppressed texts still answer `{"ok":true}`, so the form can't be used to probe who opted out.
+
 ### #4 and #5: `POST /api/twilio/sms`
 
 The client is found by the `To` number, `sms.inbound` is logged, then handling goes in this order:
@@ -114,6 +123,14 @@ The client is found by the `To` number, `sms.inbound` is logged, then handling g
 
 Twilio has its own STOP/HELP handling on long codes. How it interacts with ours is in the open questions.
 
+**Built**, with these changes from the plan above:
+- **We send the STOP, START and HELP confirmations ourselves.** In the real-call test (#9), Twilio sent nothing back for HELP, so its built-in keyword replies aren't on for this number. The STOP confirmation can't double up: if Twilio does block the number, our confirmation fails with `21610`, which is logged as expected rather than as an error.
+- **YES only re-subscribes** someone who is currently opted out. From anyone else it's an ordinary reply ("Yes, Tuesday works").
+- **OPTOUT and REVOKE** also count as STOP, matching the FCC's 2025 opt-out rule.
+- **HELP replies:** at most one per number every 10 minutes, so two auto-responders can't loop.
+- **`DONE` won't re-send** a review request to the same customer within 30 days; the owner is told instead. An inactive client tells the owner texts are paused.
+- **Compliance replies** go out even to opted-out numbers and for inactive clients.
+
 ### Vapi (later, not week 1)
 
 Reuse the lchs-web-app `/api/vapi/lead` pattern:
@@ -126,5 +143,5 @@ For multiple clients, the route becomes `/api/vapi/[clientId]` or maps Vapi's ph
 ## Open questions
 
 1. **Customer replies.** When a caller answers the missed-call text, who sees it? I'd forward customer texts to the owner's cell as `(912) 555-1234: <message>`, so the conversation doesn't die in the logs.
-2. **STOP/HELP double replies.** On US long codes Twilio usually auto-replies to STOP/HELP itself. If we also reply to HELP, the customer may get two messages. I couldn't check Twilio's docs from the build sandbox; the ngrok test should send `HELP` once to see what arrives (step 7 in `ngrok-test.md`).
+2. ~~**STOP/HELP double replies.**~~ Answered by real-call test #9: Twilio sent no HELP reply on this number, so the app sends its own (see #4 and #5 above). Re-check if a client's number is put in a Messaging Service with Advanced Opt-Out turned on.
 3. **Inactive clients.** Should `active = false` also stop forwarding calls? Today it only stops texts.

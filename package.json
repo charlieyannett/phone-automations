@@ -12,7 +12,8 @@
     "test:watch": "vitest",
     "twilio:configure": "node --env-file=.env.local scripts/configure-twilio-number.mjs",
     "check:setup": "node --env-file=.env.local scripts/check-setup.mjs",
-    "test:call": "node --env-file=.env.local scripts/simulate-caller.mjs"
+    "test:call": "node --env-file=.env.local scripts/simulate-caller.mjs",
+    "test:text": "node --env-file=.env.local scripts/simulate-texter.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.10.3",

@@ -16,7 +16,14 @@ export type EventType =
   | "system.error";
 
 /** Why we sent a text. Stored in events.metadata.purpose on sms.outbound / sms.suppressed. */
-export type SmsPurpose = "missed_call_textback";
+export type SmsPurpose =
+  | "missed_call_textback"
+  | "lead_reply"
+  | "review_request"
+  | "help_reply"
+  | "stop_confirmation"
+  | "start_confirmation"
+  | "owner_notice";
 
 export type NewEvent = {
   client_id: string;

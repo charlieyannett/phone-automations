@@ -1,6 +1,6 @@
 # Testing missed-call text-back with real calls (ngrok)
 
-This is the gate before building #3–#5. It takes about 30 minutes.
+Real-call test for missed-call text-back (#2). It passed on 2026-12-05 ([results](ngrok-test-results.md)). The texting features (#3–#5) have their own checklist in [`sms-test.md`](sms-test.md). It takes about 30 minutes.
 
 **You need:**
 - this repo on your computer (Node 22+);

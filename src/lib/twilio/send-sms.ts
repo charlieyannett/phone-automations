@@ -11,7 +11,7 @@ export type SendSmsInput = {
 
 export type SendSmsResult =
   | { status: "sent"; sid: string; twilioStatus: string; error: null }
-  | { status: "failed" | "skipped"; sid: null; twilioStatus: null; error: string };
+  | { status: "failed" | "skipped"; sid: null; twilioStatus: null; error: string; errorCode?: number };
 
 export async function sendSms(input: SendSmsInput): Promise<SendSmsResult> {
   const client = getTwilioClient();
@@ -42,6 +42,7 @@ export async function sendSms(input: SendSmsInput): Promise<SendSmsResult> {
       sid: null,
       twilioStatus: null,
       error: code ? `Twilio ${code}: ${message}` : message,
+      ...(code ? { errorCode: code } : {}),
     };
   }
 }
