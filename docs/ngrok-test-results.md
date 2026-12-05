@@ -25,6 +25,16 @@ Extra: the first `*67` attempt didn't hide the number, so the owner's own cell c
 3. **Withheld callers arrive as `"Anonymous"`.**
 4. **Twilio sends no automatic HELP reply** for this number. STOP/HELP handling (#5) has to come from the app.
 
+## Press-1 consent (2026-12-05, commit 3d4ccd9)
+
+Carriers don't count a call as consent to text, so missed callers are now asked to press 1. Tested with `npm run test:call` (a second Twilio number as the caller, owner's phone left to ring out to voicemail):
+
+| Test | Result | What happened |
+| --- | --- | --- |
+| Caller presses 1 at the prompt (`--press 1`) | PASS | `call.missed` (`dial_action`, `owner_accepted` false), then `sms.outbound` → `delivered`, with `metadata.consent` = keypress `1`, the prompt text and the time. |
+| Caller presses nothing | PASS | `call.missed`, then after the 8 s wait `sms.suppressed` (`reason` = `no_consent`, `asked` = true). No text. |
+| Owner answers and presses 1 at the screening prompt | PASS | `call.owner_accepted`, `call.answered`. No prompt to the caller, no text. |
+
 ## Before go-live
 
 - Get the A2P 10DLC campaign (or toll-free verification) approved; until then texts to real customers fail with 30034.
