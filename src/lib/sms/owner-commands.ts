@@ -2,7 +2,7 @@ import type { Client } from "@/lib/clients/types";
 import { formatPhoneForDisplay, isTextablePhone, normalizePhone } from "@/lib/phone";
 import { getTemplate, renderTemplate, withOptOutFooter } from "@/lib/templates";
 
-import { hoursAgo, sendAndLog, type MessagingDeps } from "./messaging";
+import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
 
 /** Don't send the same customer a review request more than once in this window. */
 export const REVIEW_REQUEST_COOLDOWN_HOURS = 30 * 24;
@@ -93,27 +93,12 @@ export async function handleDoneCommand(req: OwnerCommandRequest, deps: Messagin
     metadata: { command: req.command.name, argument: req.command.argument },
   });
 
-  await notifyOwner(client, notice, req, deps);
-  return result;
-}
-
-/** Text the owner back. Skipped if the owner's own cell is on the opt-out list. */
-async function notifyOwner(
-  client: Client,
-  body: string,
-  req: Pick<OwnerCommandRequest, "messageSid" | "smsStatusCallbackUrl">,
-  deps: MessagingDeps,
-): Promise<void> {
-  const owner = normalizePhone(client.owner_cell);
-  if (!owner || (await deps.isOptedOut(client.id, owner))) {
-    return;
-  }
-  await sendAndLog(deps, {
+  await notifyOwner(deps, {
     client,
-    to: owner,
-    body,
+    body: notice,
     purpose: "owner_notice",
     statusCallback: req.smsStatusCallbackUrl,
     metadata: { command_sid: req.messageSid },
   });
+  return result;
 }

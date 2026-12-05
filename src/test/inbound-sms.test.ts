@@ -91,9 +91,9 @@ describe("handleInboundSms: compliance keywords", () => {
   });
 
   it("YES from someone who isn't opted out is an ordinary reply", async () => {
-    expect(await handleInboundSms(inbound("yes"), h.deps)).toEqual({ kind: "message" });
+    expect(await handleInboundSms(inbound("yes"), h.deps)).toEqual({ kind: "message", forwarded: true });
     expect(h.deps.removeOptOut).not.toHaveBeenCalled();
-    expect(h.sent).toHaveLength(0);
+    expect(h.sent.map((text) => text.to)).toEqual([OWNER]);
   });
 
   it("HELP: replies with the help template, including the business number", async () => {
@@ -126,17 +126,9 @@ describe("handleInboundSms: compliance keywords", () => {
     expect(h.sent[0].body).toBe("Coastal Plumbing help desk. Reply STOP to opt out.");
   });
 
-  it("customer messages are only logged", async () => {
-    const result = await handleInboundSms(inbound("Can you come Tuesday?"), h.deps);
-
-    expect(result).toEqual({ kind: "message" });
-    expect(h.sent).toHaveLength(0);
-    expect(h.events.map((event) => event.type)).toEqual(["sms.inbound"]);
-  });
-
   it("DONE from a customer is just a message", async () => {
-    expect(await handleInboundSms(inbound("DONE 9125557777"), h.deps)).toEqual({ kind: "message" });
-    expect(h.sent).toHaveLength(0);
+    expect(await handleInboundSms(inbound("DONE 9125557777"), h.deps)).toEqual({ kind: "message", forwarded: true });
+    expect(h.sent.map((text) => text.to)).toEqual([OWNER]);
   });
 
   it("ignores a sender it can't read", async () => {
@@ -259,8 +251,79 @@ describe("handleInboundSms: owner DONE <phone>", () => {
     expect(vi.mocked(h.deps.sendSms).mock.calls[1][0].body).toContain("Couldn't send the review request");
   });
 
-  it("an ordinary text from the owner is only logged", async () => {
-    expect(await handleInboundSms(fromOwner("thanks"), h.deps)).toEqual({ kind: "message" });
+  it("an ordinary text from the owner is only logged, never forwarded to themselves", async () => {
+    expect(await handleInboundSms(fromOwner("thanks"), h.deps)).toEqual({ kind: "message", forwarded: false });
     expect(h.sent).toHaveLength(0);
+  });
+});
+
+describe("handleInboundSms: customer messages are forwarded to the owner", () => {
+  let h: ReturnType<typeof makeMessagingDeps>;
+
+  beforeEach(() => {
+    h = makeMessagingDeps();
+  });
+
+  it("forwards the text with the customer's number, from the business number", async () => {
+    const result = await handleInboundSms(inbound("  Can you come Tuesday?  "), h.deps);
+
+    expect(result).toEqual({ kind: "message", forwarded: true });
+    expect(h.sent).toEqual([
+      {
+        to: OWNER,
+        from: client.twilio_number,
+        body: "Text from (912) 555-1234:\nCan you come Tuesday?\n\nReply to them directly, not to this number.",
+        statusCallback: "https://app.example.com/api/twilio/sms/status",
+      },
+    ]);
+    expect(h.ofType("sms.outbound")[0]).toMatchObject({
+      contact_phone: OWNER,
+      metadata: { purpose: "customer_forward", customer_phone: CUSTOMER, in_reply_to: "SMin1" },
+    });
+  });
+
+  it("mentions attachments, and forwards a photo with no text", async () => {
+    await handleInboundSms(inbound("", { mediaCount: 1 }), h.deps);
+    await handleInboundSms(inbound("Here's the leak", { mediaCount: 3 }), h.deps);
+
+    expect(h.sent[0].body).toBe("Text from (912) 555-1234:\n[sent a photo or file]\n\nReply to them directly, not to this number.");
+    expect(h.sent[1].body).toContain("Here's the leak\n[sent 3 photos or files]");
+    expect(h.ofType("sms.inbound")[0].metadata).toMatchObject({ media_count: 1 });
+  });
+
+  it("doesn't forward an empty text", async () => {
+    expect(await handleInboundSms(inbound("   "), h.deps)).toEqual({ kind: "message", forwarded: false });
+    expect(h.sent).toHaveLength(0);
+  });
+
+  it("shortens very long messages", async () => {
+    await handleInboundSms(inbound("x".repeat(1500)), h.deps);
+    expect(h.sent[0].body).toContain(`${"x".repeat(1000)}…`);
+    expect(h.sent[0].body).not.toContain("x".repeat(1001));
+  });
+
+  it("still forwards when the client is inactive", async () => {
+    await handleInboundSms(inbound("hello", { client: makeClient({ active: false }) }), h.deps);
+    expect(h.sent.map((text) => text.to)).toEqual([OWNER]);
+  });
+
+  it("skips the forward if the owner's cell has opted out", async () => {
+    h.optOuts.add(`${client.id}:${OWNER}`);
+    expect(await handleInboundSms(inbound("hello"), h.deps)).toEqual({ kind: "message", forwarded: false });
+    expect(h.sent).toHaveLength(0);
+  });
+
+  it("a failed forward is logged as a system error", async () => {
+    h = makeMessagingDeps({
+      sendSms: vi.fn(async () => ({ status: "failed" as const, sid: null, twilioStatus: null, error: "Twilio 30034: blocked", errorCode: 30034 })),
+    });
+    expect(await handleInboundSms(inbound("hello"), h.deps)).toEqual({ kind: "message", forwarded: false });
+    expect(h.ofType("system.error")).toHaveLength(1);
+  });
+
+  it("STOP and HELP are not forwarded", async () => {
+    await handleInboundSms(inbound("STOP"), h.deps);
+    await handleInboundSms(inbound("HELP"), h.deps);
+    expect(h.sent.every((text) => text.to === CUSTOMER)).toBe(true);
   });
 });

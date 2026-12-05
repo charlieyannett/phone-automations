@@ -7,7 +7,7 @@ import { verifyTwilioWebhook } from "@/lib/twilio/webhook";
 
 export const runtime = "nodejs";
 
-/** Number -> "A message comes in": STOP / START / HELP, owner DONE commands, customer replies. */
+/** Number -> "A message comes in": STOP / START / HELP, owner DONE commands, customer replies forwarded to the owner. */
 export async function POST(request: Request) {
   const verified = await verifyTwilioWebhook(request);
   if (!verified.ok) {
@@ -38,6 +38,7 @@ export async function POST(request: Request) {
         messageSid: params.MessageSid,
         fromRaw: params.From ?? null,
         body: params.Body ?? "",
+        mediaCount: Number.parseInt(params.NumMedia ?? "0", 10) || 0,
         smsStatusCallbackUrl: `${baseUrl}/api/twilio/sms/status`,
       },
       liveMessagingDeps,

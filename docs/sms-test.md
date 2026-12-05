@@ -34,7 +34,7 @@ where contact_phone = '+1CUSTOMERPHONE'
 | 6 | Customer texts `START` | "you're subscribed to texts again" | `optout.start`, `opt_outs` row gone |
 | 7 | **From the owner's cell**, text `DONE` + the customer number | The review request with the review link | `sms.inbound`, `command.received` (`status` = `sent`), `sms.outbound` (`review_request`), then `sms.outbound` (`owner_notice`) to the owner |
 | 8 | Owner texts `DONE 123` | Nothing | `command.received` (`status` = `invalid_number`), and an `owner_notice` explaining the format |
-| 9 | Customer texts "Can you come Tuesday?" | Nothing | Only `sms.inbound` |
+| 9 | Customer texts "Can you come Tuesday?" | Nothing. The **owner** gets "Text from (…): Can you come Tuesday? …" | `sms.inbound`, `sms.outbound` (`customer_forward`) to the owner |
 
 Post a lead (replace the id with the test client's id):
 

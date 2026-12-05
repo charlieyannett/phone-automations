@@ -1,5 +1,6 @@
 import type { Client } from "@/lib/clients/types";
 import type { NewEvent, SmsPurpose } from "@/lib/events/types";
+import { normalizePhone } from "@/lib/phone";
 import type { SendSmsInput, SendSmsResult } from "@/lib/twilio/send-sms";
 
 /** Everything the lead, inbound-SMS and owner-command handlers need from the outside world. */
@@ -65,4 +66,26 @@ export async function sendAndLog(
   }
 
   return result;
+}
+
+/**
+ * Text the client's owner from the business number. Skipped (returns null)
+ * if the owner's own cell is on the opt-out list.
+ */
+export async function notifyOwner(
+  deps: MessagingDeps,
+  input: {
+    client: Client;
+    body: string;
+    purpose: "owner_notice" | "customer_forward";
+    statusCallback?: string;
+    metadata?: Record<string, unknown>;
+  },
+): Promise<SendSmsResult | null> {
+  const { client } = input;
+  const owner = normalizePhone(client.owner_cell);
+  if (!owner || (await deps.isOptedOut(client.id, owner))) {
+    return null;
+  }
+  return sendAndLog(deps, { ...input, to: owner });
 }

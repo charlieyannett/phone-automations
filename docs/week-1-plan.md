@@ -119,7 +119,7 @@ The client is found by the `To` number, `sms.inbound` is logged, then handling g
    - START / UNSTOP / YES → remove from `opt_outs`.
    - HELP / INFO → reply with the client's `help` template (business name and how to opt out).
 2. **Owner commands**, only when `From` is the client's `owner_cell`: `DONE 9125551234` sends that customer the `review_request` template with `{review_link}`, then confirms to the owner. It's skipped (and the owner is told) if the customer is opted out or the client has no review link. A `DONE` from any other number is treated as an ordinary message.
-3. **Anything else** is a customer message: logged only, for now (see open question 1).
+3. **Anything else** is a customer message: forwarded to the owner's cell (see open question 1).
 
 Twilio has its own STOP/HELP handling on long codes. How it interacts with ours is in the open questions.
 
@@ -142,6 +142,16 @@ For multiple clients, the route becomes `/api/vapi/[clientId]` or maps Vapi's ph
 
 ## Open questions
 
-1. **Customer replies.** When a caller answers the missed-call text, who sees it? I'd forward customer texts to the owner's cell as `(912) 555-1234: <message>`, so the conversation doesn't die in the logs.
+1. ~~**Customer replies.**~~ Decided 2026-12-05: forward them to the owner's cell from the business number:
+
+   ```
+   Text from (912) 555-1234:
+   <message>
+
+   Reply to them directly, not to this number.
+   ```
+
+   - Logged as `sms.outbound` with `purpose` = `customer_forward`.
+   - The owner replies from their own phone. Two-way relay through the business number isn't built.
 2. ~~**STOP/HELP double replies.**~~ Answered by real-call test #9: Twilio sent no HELP reply on this number, so the app sends its own (see #4 and #5 above). Re-check if a client's number is put in a Messaging Service with Advanced Opt-Out turned on.
 3. **Inactive clients.** Should `active = false` also stop forwarding calls? Today it only stops texts.

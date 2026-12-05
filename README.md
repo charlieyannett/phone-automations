@@ -60,7 +60,7 @@ Everything texted to a client's number is logged as `sms.inbound`, then handled 
    - there's no review link;
    - the customer opted out;
    - the customer already got a request in the last 30 days.
-3. **Anything else** is only logged for now. Nobody is notified of customer replies yet; see the open question in the week-1 plan.
+3. **Anything else from a customer is forwarded to the owner's cell** from the business number. The forward reads `Text from (912) 555-1234:`, then the message (up to 1,000 characters; photos are noted), then "Reply to them directly, not to this number." Replies to the missed-call and lead texts reach a person this way. Forwards still go out when the client is inactive, because it's the owner's own line. Texts the owner sends to the business number that aren't `DONE` are only logged.
 
 ## Local setup
 

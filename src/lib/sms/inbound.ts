@@ -3,11 +3,14 @@ import { classifyKeyword } from "@/lib/compliance/keywords";
 import { formatPhoneForDisplay, normalizePhone } from "@/lib/phone";
 import { getTemplate, renderTemplate, type TemplateKey } from "@/lib/templates";
 
-import { hoursAgo, sendAndLog, type MessagingDeps } from "./messaging";
+import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
 import { handleDoneCommand, parseOwnerCommand, type DoneResult } from "./owner-commands";
 
 /** At most one HELP reply per number in this window, so two auto-responders can't loop. */
 export const HELP_REPLY_COOLDOWN_HOURS = 1 / 6; // 10 minutes
+
+/** Longest customer message forwarded to the owner; the full text is always in events. */
+export const MAX_FORWARDED_CHARS = 1000;
 
 export type InboundSmsRequest = {
   client: Client;
@@ -15,6 +18,8 @@ export type InboundSmsRequest = {
   /** Raw `From` of the inbound text. */
   fromRaw: string | null;
   body: string;
+  /** Twilio's NumMedia: photos or files attached to the text. */
+  mediaCount?: number;
   /** Absolute URL for SMS delivery callbacks. */
   smsStatusCallbackUrl?: string;
 };
@@ -23,14 +28,14 @@ export type InboundSmsResult =
   | { kind: "stop" | "start" }
   | { kind: "help"; replied: boolean }
   | { kind: "owner_command"; result: DoneResult }
-  | { kind: "message" }
+  | { kind: "message"; forwarded: boolean }
   | { kind: "ignored"; reason: "sender_unreadable" };
 
 /**
  * A text arrived on a client's number. Order matters:
  * 1. compliance keywords (STOP / START / HELP) from anyone, including the owner;
  * 2. `DONE <phone>` from the owner's cell;
- * 3. anything else is a customer message: logged only, for now.
+ * 3. anything else from a customer is forwarded to the owner's cell.
  */
 export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDeps): Promise<InboundSmsResult> {
   const { client, messageSid, body } = req;
@@ -42,7 +47,7 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDe
     contact_phone: from,
     twilio_sid: messageSid,
     body,
-    metadata: { from_raw: req.fromRaw },
+    metadata: { from_raw: req.fromRaw, ...(req.mediaCount ? { media_count: req.mediaCount } : {}) },
   });
 
   if (!from) {
@@ -85,9 +90,43 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDe
       );
       return { kind: "owner_command", result };
     }
+    // The owner texting their own business number: nothing to forward.
+    return { kind: "message", forwarded: false };
   }
 
-  return { kind: "message" };
+  return { kind: "message", forwarded: await forwardToOwner(req, from, deps) };
+}
+
+/**
+ * Pass a customer's text on to the owner, so a reply to the missed-call or
+ * lead text doesn't die in the logs. Sent even when the client is inactive:
+ * like call forwarding, it's the owner's own line, not an automated text to
+ * the customer.
+ */
+async function forwardToOwner(req: InboundSmsRequest, from: string, deps: MessagingDeps): Promise<boolean> {
+  const text = req.body.trim();
+  const media = req.mediaCount ?? 0;
+  if (!text && media === 0) {
+    return false;
+  }
+
+  const lines = [`Text from ${formatPhoneForDisplay(from)}:`];
+  if (text) {
+    lines.push(text.length > MAX_FORWARDED_CHARS ? `${text.slice(0, MAX_FORWARDED_CHARS).trimEnd()}…` : text);
+  }
+  if (media > 0) {
+    lines.push(media === 1 ? "[sent a photo or file]" : `[sent ${media} photos or files]`);
+  }
+  lines.push("", "Reply to them directly, not to this number.");
+
+  const result = await notifyOwner(deps, {
+    client: req.client,
+    body: lines.join("\n"),
+    purpose: "customer_forward",
+    statusCallback: req.smsStatusCallbackUrl,
+    metadata: { customer_phone: from, in_reply_to: req.messageSid },
+  });
+  return result?.status === "sent";
 }
 
 /** Compliance replies go out even to opted-out numbers and inactive clients: carriers require them. */

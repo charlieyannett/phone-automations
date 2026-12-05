@@ -53,10 +53,16 @@ describe("POST /api/twilio/sms", () => {
         messageSid: "SMin1",
         fromRaw: "+19125551234",
         body: "STOP",
+        mediaCount: 0,
         smsStatusCallbackUrl: "https://app.example.com/api/twilio/sms/status",
       },
       {},
     );
+  });
+
+  it("passes the attachment count through", async () => {
+    await sms({ NumMedia: "2" });
+    expect(handleInboundSms).toHaveBeenCalledWith(expect.objectContaining({ mediaCount: 2 }), {});
   });
 
   it("rejects unsigned and tampered requests before doing any work", async () => {
