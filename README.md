@@ -17,12 +17,16 @@ Caller ──► client's Twilio number ──► /api/twilio/voice
            owner presses 1           ──► /api/twilio/voice/dial-status ──► log call.answered
            no answer / busy /
            voicemail (no key press)  ──► /api/twilio/voice/dial-status ──► log call.missed
-                                         └─ text caller from the client's number (client's template)
-                                         └─ caller still on the line hears "we're texting you"
+                                         └─ caller hears "Press 1 and we'll text you at this number…"
+           caller presses 1          ──► /api/twilio/voice/text-consent ──► text caller from the client's number
+                                         └─ "Thanks. We've sent you a text message."
+           no key / caller hung up   ──► no text (sms.suppressed, reason no_consent, when we know)
            call ends                 ──► /api/twilio/voice/status (safety net if no outcome was recorded)
 ```
 
-The caller is **not** texted if they're on the client's opt-out list, the caller ID is withheld or non-US, the caller is the owner, the client is inactive, or they already got a missed-call text in the last 12 hours. Each of these is logged as `sms.suppressed` with a reason. See [`docs/week-1-plan.md`](docs/week-1-plan.md) for the full decision logic.
+**Only callers who press 1 are texted.** Carriers don't count a phone call as permission to text, but they do count the caller pressing a key after being asked ("interactive" opt-in). The keypress is stored with the text, in `metadata.consent` on its `sms.outbound` event. Callers who hang up before the prompt aren't texted.
+
+The caller isn't offered a text (and is **not** texted) if they're on the client's opt-out list, the caller ID is withheld or non-US, the caller is the owner, the client is inactive, or they already got a missed-call text in the last 12 hours. Each of these is logged as `sms.suppressed` with a reason. See [`docs/week-1-plan.md`](docs/week-1-plan.md) for the full decision logic.
 
 ## Website lead reply (#3)
 
@@ -122,7 +126,7 @@ values (
 Optional per-client settings: `ring_timeout_seconds` (default 20), `screen_calls` (default true, see "Voicemail" below), `active` (false = calls still forward, no automated texts).
 
 Template keys you can override (defaults in [`src/lib/templates.ts`](src/lib/templates.ts)):
-- calls: `missed_call`, `missed_call_voice`, `missed_call_voice_no_text`, `screen_prompt`;
+- calls: `missed_call` (the text), `missed_call_consent_prompt` (the press-1 question; keep "Press 1" and the rates line), `missed_call_voice` (after they press 1), `missed_call_voice_no_text`, `screen_prompt`;
 - texts: `lead_reply`, `review_request`, `help`, `stop_confirmation`, `start_confirmation`.
 
 Placeholders: `{business_name}`, `{business_phone}`, `{review_link}`, `{name}` (the lead's first name), `{message}`. Missed-call, lead and review texts automatically get "Reply STOP to opt out." unless the template already mentions STOP.
@@ -151,9 +155,9 @@ Do this once per client. `YOUR_DOMAIN` is your Vercel production domain, e.g. `l
 
 ### Voicemail
 
-To Twilio, a call picked up by the owner's voicemail looks answered. So by default (`screen_calls = true`) the owner hears "Call for {business}. Press 1 to accept." and only a key press counts as answered. Voicemail can't press 1, so those callers get the text.
+To Twilio, a call picked up by the owner's voicemail looks answered. So by default (`screen_calls = true`) the owner hears "Call for {business}. Press 1 to accept." and only a key press counts as answered. Voicemail can't press 1, so those callers are offered the text.
 
-If a client doesn't want to press 1, set `screen_calls = false`. Then keep `ring_timeout_seconds` below their carrier's voicemail pickup (usually 25–30s) so the timeout fires first; if their voicemail answers sooner, those callers won't be texted.
+If a client doesn't want to press 1, set `screen_calls = false`. Then keep `ring_timeout_seconds` below their carrier's voicemail pickup (usually 25–30s) so the timeout fires first; if their voicemail answers sooner, those callers are never offered a text.
 
 ## Local testing with real calls
 

@@ -6,6 +6,10 @@ import { VoiceResponse, type VoiceResponseType } from "@/lib/twilio/twiml";
 export const DIAL_ACTION_PATH = "/api/twilio/voice/dial-status";
 export const SCREEN_PATH = "/api/twilio/voice/screen";
 export const SCREEN_RESULT_PATH = "/api/twilio/voice/screen-result";
+export const TEXT_CONSENT_PATH = "/api/twilio/voice/text-consent";
+
+/** Seconds a waiting caller has to press 1 after the consent prompt. */
+export const TEXT_CONSENT_TIMEOUT_SECONDS = 8;
 
 function withQuery(path: string, query: Record<string, string>) {
   return `${path}?${new URLSearchParams(query).toString()}`;
@@ -59,7 +63,28 @@ export function buildScreenTwiml(client: Client, parentCallSid: string): VoiceRe
   return response;
 }
 
-/** What a caller still on the line hears after the ring timeout. */
+/**
+ * Nobody answered and the caller is still on the line: ask whether they want
+ * a text. Only pressing 1 counts as consent. actionOnEmptyResult makes Twilio
+ * post to the action even when no key is pressed, so a "no" is logged too.
+ */
+export function buildTextConsentTwiml(client: Client): VoiceResponseType {
+  const response = new VoiceResponse();
+  const gather = response.gather({
+    numDigits: 1,
+    timeout: TEXT_CONSENT_TIMEOUT_SECONDS,
+    actionOnEmptyResult: true,
+    action: TEXT_CONSENT_PATH,
+    method: "POST",
+  });
+  gather.say(renderTemplate(getTemplate(client, "missed_call_consent_prompt"), { business_name: client.business_name }));
+  // Only reached if the action can't be fetched.
+  response.say(renderTemplate(getTemplate(client, "missed_call_voice_no_text"), { business_name: client.business_name }));
+  response.hangup();
+  return response;
+}
+
+/** What the caller hears at the end of a missed call: whether a text is on its way. */
 export function buildMissedCallTwiml(client: Client, textSent: boolean): VoiceResponseType {
   const response = new VoiceResponse();
   const key = textSent ? "missed_call_voice" : "missed_call_voice_no_text";

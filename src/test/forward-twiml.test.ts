@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildForwardTwiml, buildMissedCallTwiml, buildScreenTwiml } from "@/lib/calls/forward";
+import { buildForwardTwiml, buildMissedCallTwiml, buildScreenTwiml, buildTextConsentTwiml } from "@/lib/calls/forward";
 
 import { makeClient } from "./fixtures";
 
@@ -41,10 +41,23 @@ describe("buildScreenTwiml", () => {
   });
 });
 
+describe("buildTextConsentTwiml", () => {
+  it("asks the caller to press 1, with rates disclosed, and posts even when nothing is pressed", () => {
+    const xml = buildTextConsentTwiml(makeClient()).toString();
+
+    expect(xml).toContain('numDigits="1"');
+    expect(xml).toContain('actionOnEmptyResult="true"');
+    expect(xml).toContain('action="/api/twilio/voice/text-consent"');
+    expect(xml).toContain("Press 1 and we'll text you at this number");
+    expect(xml).toContain("Message and data rates may apply.");
+    expect(xml).toMatch(/<\/Gather><Say>.*<\/Say><Hangup\/><\/Response>$/);
+  });
+});
+
 describe("buildMissedCallTwiml", () => {
-  it("tells a waiting caller a text is coming, then hangs up", () => {
+  it("confirms the text was sent, then hangs up", () => {
     const xml = buildMissedCallTwiml(makeClient(), true).toString();
-    expect(xml).toContain("sending you a text");
+    expect(xml).toContain("sent you a text");
     expect(xml).toContain("<Hangup/>");
   });
 

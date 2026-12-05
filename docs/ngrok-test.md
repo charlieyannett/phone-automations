@@ -74,16 +74,17 @@ where type = 'sms.outbound'
 | # | Do this | Owner phone | Customer phone | Expected `events` |
 | --- | --- | --- | --- | --- |
 | 1 | Owner answers, **presses 1**, talks, hangs up | Rings, showing the customer's number; prompt "Call for Test Plumbing. Press 1 to accept." | Normal call | `call.inbound`, `call.owner_accepted`, `call.answered`. **No text.** |
-| 2 | Owner **doesn't answer**; let it ring out | Rings ~20s | Hears "Sorry, we can't get to the phone right now. We're sending you a text…", then gets the text | `call.inbound`, `call.missed` (`dial_call_status` = `no-answer`), `sms.outbound` → `delivered` |
-| 3 | Reset cooldown. Owner **declines** (red button) | Rings, then declined | Same as 2 | `call.missed` (`busy` or `no-answer`), `sms.outbound` |
-| 4 | Reset cooldown. Owner **answers but doesn't press 1**, waits for the prompt to end | Prompt, then the owner leg drops | Same as 2 | `call.missed` with `owner_accepted: false`, `sms.outbound` |
-| 5 | Reset cooldown. Real voicemail: set `ring_timeout_seconds = 45` for the client, don't touch the owner phone | Rings until its voicemail picks up | Same as 2 | `call.missed`, `sms.outbound`. Afterwards set it back to 20 |
-| 6 | Reset cooldown. **Customer hangs up after ~2 rings** | Stops ringing | Gets the text | `call.missed` + `sms.outbound`. **Note `metadata->>'source'`**: `dial_action` or `status_callback` |
-| 7 | **Don't** reset. Call again, let it ring out | Rings | Hears "…Please try us again shortly." **No text** | `call.missed`, `sms.suppressed` (`reason` = `recently_texted`) |
+| 2 | Owner **doesn't answer**; let it ring out. Customer **presses 1** at the prompt | Rings ~20s | Hears "Sorry, we can't get to the phone right now. Press 1 and we'll text you…", presses 1, hears "Thanks. We've sent you a text message.", then gets the text | `call.inbound`, `call.missed` (`dial_call_status` = `no-answer`), `sms.outbound` with `metadata.consent` → `delivered` |
+| 3 | Reset cooldown. Owner **declines** (red button); customer presses 1 | Rings, then declined | Same as 2 | `call.missed` (`busy` or `no-answer`), `sms.outbound` |
+| 4 | Reset cooldown. Owner **answers but doesn't press 1**, waits for the prompt to end; customer presses 1 | Prompt, then the owner leg drops | Same as 2 | `call.missed` with `owner_accepted: false`, `sms.outbound` |
+| 5 | Reset cooldown. Real voicemail: set `ring_timeout_seconds = 45` for the client, don't touch the owner phone; customer presses 1 | Rings until its voicemail picks up | Same as 2 | `call.missed`, `sms.outbound`. Afterwards set it back to 20 |
+| 6 | Reset cooldown. **Customer hangs up after ~2 rings** | Stops ringing | **No text** (they were never asked) | `call.missed` only (`source` = `dial_action`), or `sms.suppressed` (`reason` = `no_consent`) if it came through `status_callback` |
+| 6b | Reset cooldown. Let it ring out, then **don't press anything** at the prompt | Rings ~20s | Hears the prompt, then "Please try us again shortly." **No text** | `call.missed`, `sms.suppressed` (`reason` = `no_consent`, `asked` = true) |
+| 7 | **Don't** reset (after a test that sent a text). Call again, let it ring out | Rings | No prompt; hears "…Please try us again shortly." **No text** | `call.missed`, `sms.suppressed` (`reason` = `recently_texted`) |
 | 8 | Reset cooldown. Customer dials `*67` + number (hides caller ID) | Rings, showing your Twilio number | No text | `sms.suppressed` (`reason` = `caller_not_textable`) |
 | 9 | From the customer phone, **text `HELP`** to the Twilio number | – | Note any automatic reply | Nothing yet (`/api/twilio/sms` isn't built). This shows what Twilio does on its own |
 
-Test 6 checks the one path I couldn't confirm against Twilio's docs: whether Twilio reports a caller hang-up to `dial-status`, or only to the status callback. Either way the customer should get exactly one text. The `source` value tells us which path Twilio uses.
+Test 6 confirmed on 2026-12-05 that Twilio reports a caller hang-up to `dial-status` ([results](ngrok-test-results.md)). With press-1 consent, a caller who hangs up is never texted, whichever path reports it.
 
 ## 5. Look at what was logged
 

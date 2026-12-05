@@ -1,5 +1,5 @@
 import { liveMissedCallDeps } from "@/lib/calls/deps";
-import { buildMissedCallTwiml } from "@/lib/calls/forward";
+import { buildMissedCallTwiml, buildTextConsentTwiml } from "@/lib/calls/forward";
 import { handleCallOutcome } from "@/lib/calls/missed-call";
 import { getClientByTwilioNumber } from "@/lib/clients/repository";
 import { logEvent } from "@/lib/events/log";
@@ -8,13 +8,13 @@ import { verifyTwilioWebhook } from "@/lib/twilio/webhook";
 
 export const runtime = "nodejs";
 
-/** <Dial action>: the owner's phone stopped ringing. Answered, or missed -> text back. */
+/** <Dial action>: the owner's phone stopped ringing. Answered, or missed -> ask the caller to press 1 for a text. */
 export async function POST(request: Request) {
   const verified = await verifyTwilioWebhook(request);
   if (!verified.ok) {
     return verified.response;
   }
-  const { params, baseUrl } = verified.webhook;
+  const { params } = verified.webhook;
 
   const client = await getClientByTwilioNumber(params.To ?? "");
   if (!client || !params.CallSid) {
@@ -30,7 +30,6 @@ export async function POST(request: Request) {
         source: "dial_action",
         dialCallStatus: params.DialCallStatus ?? null,
         dialCallDuration: params.DialCallDuration ?? null,
-        smsStatusCallbackUrl: `${baseUrl}/api/twilio/sms/status`,
       },
       liveMissedCallDeps,
     );
@@ -38,8 +37,11 @@ export async function POST(request: Request) {
     if (result.outcome === "answered" || result.duplicate) {
       return twimlResponse(hangupTwiml());
     }
-    // If the caller is still on the line (ring timeout), tell them what happens next.
-    return twimlResponse(buildMissedCallTwiml(client, result.text === "sent"));
+    // The caller is still on the line: offer a text, which needs their keypress.
+    if (result.text === "ask_consent") {
+      return twimlResponse(buildTextConsentTwiml(client));
+    }
+    return twimlResponse(buildMissedCallTwiml(client, false));
   } catch (error) {
     console.error("Missed-call handling failed:", error);
     await logEvent({

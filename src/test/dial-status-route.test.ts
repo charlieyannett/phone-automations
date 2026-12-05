@@ -55,19 +55,24 @@ describe("POST /api/twilio/voice/dial-status", () => {
     vi.clearAllMocks();
   });
 
-  it("no-answer: texts the caller and tells them a text is coming", async () => {
+  it("no-answer: asks the caller to press 1 for a text and texts nothing yet", async () => {
     const response = await dialStatus({ DialCallStatus: "no-answer" });
     const xml = await response.text();
 
     expect(response.headers.get("content-type")).toContain("text/xml");
-    expect(xml).toContain("sending you a text");
-    expect(fakeDeps.sendSms).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "+19125551234",
-        from: client.twilio_number,
-        statusCallback: "https://app.example.com/api/twilio/sms/status",
-      }),
-    );
+    expect(xml).toContain('action="/api/twilio/voice/text-consent"');
+    expect(xml).toContain('actionOnEmptyResult="true"');
+    expect(xml).toContain("Press 1 and we'll text you");
+    expect(fakeDeps.sendSms).not.toHaveBeenCalled();
+  });
+
+  it("no-answer from an opted-out caller: no prompt, no text", async () => {
+    fakeDeps.isOptedOut.mockResolvedValue(true);
+    const xml = await (await dialStatus({ DialCallStatus: "no-answer" })).text();
+
+    expect(xml).not.toContain("Gather");
+    expect(xml).toContain("Please try us again shortly");
+    expect(fakeDeps.sendSms).not.toHaveBeenCalled();
   });
 
   it("completed: hangs up without texting", async () => {

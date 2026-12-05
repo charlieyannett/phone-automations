@@ -13,13 +13,14 @@ const FINAL_CALL_STATUSES = new Set(["completed", "busy", "no-answer", "failed",
  * Twilio number -> "Call status changes". Safety net: if the call ended
  * without the <Dial> action recording an outcome (e.g. the caller hung up
  * while it was still ringing), work it out from the forwarded leg instead.
+ * Such a caller was never asked to press 1, so they are not texted.
  */
 export async function POST(request: Request) {
   const verified = await verifyTwilioWebhook(request);
   if (!verified.ok) {
     return verified.response;
   }
-  const { params, baseUrl } = verified.webhook;
+  const { params } = verified.webhook;
 
   const callSid = params.CallSid;
   if (!callSid || !FINAL_CALL_STATUSES.has(params.CallStatus ?? "")) {
@@ -44,7 +45,6 @@ export async function POST(request: Request) {
         callerRaw: params.From ?? null,
         source: "status_callback",
         forwardedLegAnswered,
-        smsStatusCallbackUrl: `${baseUrl}/api/twilio/sms/status`,
       },
       liveMissedCallDeps,
     );

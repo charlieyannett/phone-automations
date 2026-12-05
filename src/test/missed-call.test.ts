@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { handleCallOutcome, type CallOutcomeRequest, type MissedCallDeps } from "@/lib/calls/missed-call";
+import {
+  handleCallOutcome,
+  handleTextConsent,
+  type CallOutcomeRequest,
+  type MissedCallDeps,
+  type TextConsentRequest,
+} from "@/lib/calls/missed-call";
 import type { NewEvent } from "@/lib/events/types";
 
 import { makeClient } from "./fixtures";
@@ -43,6 +49,16 @@ function request(overrides: Partial<CallOutcomeRequest> = {}): CallOutcomeReques
     callerRaw: CALLER,
     source: "dial_action",
     dialCallStatus: "no-answer",
+    ...overrides,
+  };
+}
+
+function consent(overrides: Partial<TextConsentRequest> = {}): TextConsentRequest {
+  return {
+    client: makeClient(),
+    callSid: "CA123",
+    callerRaw: CALLER,
+    digits: "1",
     smsStatusCallbackUrl: "https://app.example.com/api/twilio/sms/status",
     ...overrides,
   };
@@ -63,27 +79,15 @@ describe("handleCallOutcome", () => {
     expect(harness.events.map((e) => e.type)).toEqual(["call.answered"]);
   });
 
-  it("missed call: texts the caller from the client's number using the template", async () => {
-    const client = makeClient({ templates: { missed_call: "Hey! {business_name} missed you." } });
-    const result = await handleCallOutcome(request({ client }), harness.deps);
+  it("missed call with the caller on the line: asks them to press 1 and texts nothing yet", async () => {
+    const result = await handleCallOutcome(request(), harness.deps);
 
-    expect(result).toEqual({ outcome: "missed", duplicate: false, text: "sent" });
-    expect(harness.deps.sendSms).toHaveBeenCalledWith({
-      to: CALLER,
-      from: client.twilio_number,
-      body: "Hey! Coastal Plumbing missed you. Reply STOP to opt out.",
-      statusCallback: "https://app.example.com/api/twilio/sms/status",
-    });
-    expect(harness.events.map((e) => e.type)).toEqual(["call.missed", "sms.outbound"]);
-    expect(harness.events[1]).toMatchObject({
-      contact_phone: CALLER,
-      twilio_sid: "SM123",
-      status: "queued",
-      metadata: { purpose: "missed_call_textback", call_sid: "CA123" },
-    });
+    expect(result).toEqual({ outcome: "missed", duplicate: false, text: "ask_consent" });
+    expect(harness.deps.sendSms).not.toHaveBeenCalled();
+    expect(harness.events.map((e) => e.type)).toEqual(["call.missed"]);
   });
 
-  it("records the outcome before sending, so a failed claim never texts", async () => {
+  it("records the outcome before anything else, so a failed claim never asks or texts", async () => {
     const { deps } = makeDeps({
       recordCallOutcome: vi.fn(async () => {
         throw new Error("db down");
@@ -94,21 +98,26 @@ describe("handleCallOutcome", () => {
     expect(deps.sendSms).not.toHaveBeenCalled();
   });
 
-  it("duplicate webhook for the same call never sends a second text", async () => {
+  it("a duplicate webhook for the same call is ignored", async () => {
     await handleCallOutcome(request(), harness.deps);
     const second = await handleCallOutcome(request({ source: "status_callback", dialCallStatus: null }), harness.deps);
 
     expect(second).toEqual({ outcome: "missed", duplicate: true, text: "not_needed" });
-    expect(harness.deps.sendSms).toHaveBeenCalledTimes(1);
+    expect(harness.deps.sendSms).not.toHaveBeenCalled();
   });
 
-  it("status-callback fallback: caller hung up while ringing -> missed and texted", async () => {
+  it("status-callback fallback: caller hung up while ringing -> missed, never asked, not texted", async () => {
     const result = await handleCallOutcome(
       request({ source: "status_callback", dialCallStatus: null, forwardedLegAnswered: false }),
       harness.deps,
     );
 
-    expect(result).toMatchObject({ outcome: "missed", text: "sent" });
+    expect(result).toEqual({ outcome: "missed", duplicate: false, text: "suppressed", reason: "no_consent" });
+    expect(harness.deps.sendSms).not.toHaveBeenCalled();
+    expect(harness.events.at(-1)).toMatchObject({
+      type: "sms.suppressed",
+      metadata: { reason: "no_consent", asked: false, call_sid: "CA123" },
+    });
   });
 
   it("never texts an opted-out caller", async () => {
@@ -154,7 +163,7 @@ describe("handleCallOutcome", () => {
     const result = await handleCallOutcome(request({ client, dialCallStatus: "completed" }), harness.deps);
 
     expect(harness.deps.hasOwnerAccepted).toHaveBeenCalledWith(client.id, "CA123");
-    expect(result).toMatchObject({ outcome: "missed", text: "sent" });
+    expect(result).toMatchObject({ outcome: "missed", text: "ask_consent" });
   });
 
   it("screened call the owner accepted is answered", async () => {
@@ -163,6 +172,66 @@ describe("handleCallOutcome", () => {
     const result = await handleCallOutcome(request({ client, dialCallStatus: "completed" }), deps);
 
     expect(result).toMatchObject({ outcome: "answered" });
+    expect(deps.sendSms).not.toHaveBeenCalled();
+  });
+
+});
+
+describe("handleTextConsent", () => {
+  let harness: ReturnType<typeof makeDeps>;
+
+  beforeEach(() => {
+    harness = makeDeps();
+  });
+
+  it("pressed 1: texts the caller from the client's number and stores the consent", async () => {
+    const client = makeClient({ templates: { missed_call: "Hey! {business_name} missed you." } });
+    const result = await handleTextConsent(consent({ client }), harness.deps);
+
+    expect(result).toEqual({ text: "sent" });
+    expect(harness.deps.sendSms).toHaveBeenCalledWith({
+      to: CALLER,
+      from: client.twilio_number,
+      body: "Hey! Coastal Plumbing missed you. Reply STOP to opt out.",
+      statusCallback: "https://app.example.com/api/twilio/sms/status",
+    });
+    expect(harness.events).toHaveLength(1);
+    expect(harness.events[0]).toMatchObject({
+      type: "sms.outbound",
+      contact_phone: CALLER,
+      twilio_sid: "SM123",
+      status: "queued",
+      metadata: {
+        purpose: "missed_call_textback",
+        call_sid: "CA123",
+        consent: { method: "keypress", digit: "1", at: NOW.toISOString() },
+      },
+    });
+    expect((harness.events[0].metadata?.consent as { prompt: string }).prompt).toContain("Press 1");
+  });
+
+  it.each([
+    ["nothing pressed", null],
+    ["empty Digits", ""],
+    ["another key", "2"],
+  ])("%s: no text, logged as no_consent", async (_label, digits) => {
+    const result = await handleTextConsent(consent({ digits }), harness.deps);
+
+    expect(result).toEqual({ text: "suppressed", reason: "no_consent" });
+    expect(harness.deps.sendSms).not.toHaveBeenCalled();
+    expect(harness.events).toEqual([
+      expect.objectContaining({
+        type: "sms.suppressed",
+        metadata: expect.objectContaining({ reason: "no_consent", asked: true, digits: digits || null }),
+      }),
+    ]);
+  });
+
+  it("checks opt-outs again before texting", async () => {
+    const { deps } = makeDeps({ isOptedOut: vi.fn(async () => true) });
+    const result = await handleTextConsent(consent(), deps);
+
+    expect(result).toEqual({ text: "suppressed", reason: "opted_out" });
     expect(deps.sendSms).not.toHaveBeenCalled();
   });
 
@@ -175,11 +244,10 @@ describe("handleCallOutcome", () => {
         error: "Twilio 21610: unsubscribed recipient",
       })),
     });
-    const result = await handleCallOutcome(request(), deps);
+    const result = await handleTextConsent(consent(), deps);
 
-    expect(result).toMatchObject({ outcome: "missed", text: "failed" });
+    expect(result).toEqual({ text: "failed" });
     expect(events.map((e) => [e.type, e.status])).toEqual([
-      ["call.missed", "no-answer"],
       ["sms.outbound", "failed"],
       ["system.error", undefined],
     ]);

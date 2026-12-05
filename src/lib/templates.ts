@@ -10,8 +10,13 @@ export const DEFAULT_TEMPLATES = {
   // SMS to a caller whose call wasn't answered.
   missed_call:
     "Hi, this is {business_name}. Sorry we missed your call! How can we help? Reply here and we'll get right back to you.",
-  // What the caller hears if they're still on the line when the ring timeout ends.
-  missed_call_voice: "Sorry, we can't get to the phone right now. We're sending you a text message so we can help.",
+  // What a caller still on the line hears when nobody answers. Carriers count
+  // pressing 1 as consent to the missed-call text; nothing is texted without it.
+  missed_call_consent_prompt:
+    "Sorry, we can't get to the phone right now. Press 1 and we'll text you at this number so we can help. Message and data rates may apply.",
+  // After they press 1 and the text went out.
+  missed_call_voice: "Thanks. We've sent you a text message. Goodbye.",
+  // No key pressed, the text couldn't be sent, or texting isn't possible for this caller.
   missed_call_voice_no_text: "Sorry, we can't get to the phone right now. Please try us again shortly.",
   // What the owner hears on a screened call.
   screen_prompt: "Call for {business_name}. Press 1 to accept.",
