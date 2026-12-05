@@ -13,6 +13,8 @@ const eslintConfig = defineConfig([
     "build/**",
     "coverage/**",
     "next-env.d.ts",
+    // Local, gitignored helper scripts.
+    ".local/**",
   ]),
 ]);
 
