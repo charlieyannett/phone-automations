@@ -1,6 +1,8 @@
 import { vi } from "vitest";
 
 import type { AssistantDecision, TranscriptLine } from "@/lib/ai/assistant";
+import { classifyKeyword } from "@/lib/compliance/keywords";
+import { collectUnanswered } from "@/lib/conversations/store";
 import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "@/lib/conversations/types";
 import type { NewEvent } from "@/lib/events/types";
 import type { InboundDeps } from "@/lib/sms/assistant-flow";
@@ -93,8 +95,28 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
     }),
     newerInboundExists: vi.fn(async (clientId: string, phone: string, messageSid: string) => {
       const own = events.findIndex((e) => e.type === "sms.inbound" && e.twilio_sid === messageSid);
-      return own >= 0 && events.slice(own + 1).some((e) => e.type === "sms.inbound" && e.client_id === clientId && e.contact_phone === phone);
+      return (
+        own >= 0 &&
+        events
+          .slice(own + 1)
+          .some((e) => e.type === "sms.inbound" && e.client_id === clientId && e.contact_phone === phone && !classifyKeyword(e.body))
+      );
     }),
+    unansweredTexts: vi.fn(async (clientId: string, phone: string, excludeSid: string) =>
+      collectUnanswered(
+        events
+          .filter((e) => e.client_id === clientId && (e.type === "sms.inbound" || e.type === "sms.outbound"))
+          .filter((e) => e.contact_phone === phone || e.metadata?.customer_phone === phone)
+          .reverse(),
+        phone,
+        excludeSid,
+      ),
+    ),
+    recentOwnerTexts: vi.fn(async (clientId: string, ownerPhone: string) =>
+      events
+        .filter((e) => e.client_id === clientId && e.type === "sms.outbound" && e.contact_phone === ownerPhone && e.body)
+        .map((e) => e.body as string),
+    ),
     conversationHistory: vi.fn(async (clientId: string, phone: string) =>
       events
         .filter((event) => event.client_id === clientId && event.contact_phone === phone)

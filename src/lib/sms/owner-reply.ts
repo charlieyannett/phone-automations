@@ -3,7 +3,7 @@ import type { ConversationDeps } from "@/lib/conversations/types";
 import { formatPhoneForDisplay, isTextablePhone, normalizePhone } from "@/lib/phone";
 
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
-import { quotesOurMessage } from "./owner-text-guards";
+import { quotesOurMessage, quotesRecentOwnerText } from "./owner-text-guards";
 
 /** A plain reply goes to the most recent conversation in this window. */
 export const REPLY_WINDOW_HOURS = 72;
@@ -28,6 +28,7 @@ export function parseLeadingNumber(body: string): { number: string; message: str
 export type OwnerReplyResult =
   | "sent"
   | "quoted"
+  | "malformed_command"
   | "failed"
   | "invalid_number"
   | "no_recent_customer"
@@ -36,7 +37,8 @@ export type OwnerReplyResult =
   | "too_long"
   | "opted_out";
 
-export type OwnerDeps = MessagingDeps & Pick<ConversationDeps, "saveConversation" | "getConversation">;
+export type OwnerDeps = MessagingDeps &
+  Pick<ConversationDeps, "saveConversation" | "getConversation" | "recentOwnerTexts">;
 
 /** Text the owner a note from the business number (only when something needs their attention). */
 export function makeTell(
@@ -136,9 +138,11 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: OwnerDeps):
   const media = req.mediaCount ?? 0;
   const tell = makeTell(deps, client, req);
 
-  if (quotesOurMessage(req.body)) {
-    // A copy or forward of one of our texts: it may carry another customer's
-    // number and message, so it must never reach a customer.
+  const sentToOwner = await deps.recentOwnerTexts(client.id, client.owner_cell, hoursAgo(deps, 7 * 24));
+  if (quotesOurMessage(req.body) || quotesRecentOwnerText(req.body, sentToOwner)) {
+    // A copy, forward or reaction (in any language) quoting one of our texts:
+    // it may carry another customer's number and message, so it must never
+    // reach a customer.
     await tell("That looks like a copy of one of my messages, so it wasn't sent to a customer. Type your reply instead.", {
       reason: "quoted",
     });

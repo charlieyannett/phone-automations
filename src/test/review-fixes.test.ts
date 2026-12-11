@@ -64,15 +64,27 @@ describe("owner commands only take a bare phone number", () => {
     expect(sentTo(JANE)[0].body).toContain("review");
   });
 
-  it.each(["Call (912) 555-0187, ask for Sarah", "Call 911 if it floods"])(
-    "%j is passed on as a reply, not a bridge call",
-    async (body) => {
-      await send(JANE, "How do I book?");
-      expect(await send(OWNER, body)).toEqual({ kind: "owner_reply", result: "sent" });
-      expect(h.calls).toHaveLength(0);
-      expect(sentTo(JANE).at(-1)?.body).toBe(body);
-    },
-  );
+  it.each(["Call 911 if it floods", "Call 911!", "Done 2-3 days"])("%j is passed on as a reply", async (body) => {
+    await send(JANE, "How do I book?");
+    expect(await send(OWNER, body)).toEqual({ kind: "owner_reply", result: "sent" });
+    expect(h.calls).toHaveLength(0);
+    expect(sentTo(JANE).at(-1)?.body).toBe(body);
+  });
+
+  it.each([
+    ["DONE 9125559876 thanks", "DONE"],
+    ["CALL 9125559876 now", "CALL"],
+    ["AI OFF 9125559876 please", "AI OFF"],
+    ["Call (912) 555-0187, ask for Sarah", "CALL"],
+  ])("%j (a command, a full number and more words) is refused, never sent to a customer", async (body, command) => {
+    await send(JANE, "Hi");
+    const toJane = sentTo(JANE).length;
+    expect(await send(OWNER, body)).toEqual({ kind: "owner_reply", result: "malformed_command" });
+    expect(sentTo(JANE)).toHaveLength(toJane);
+    expect(sentTo(BOB)).toHaveLength(0);
+    expect(h.calls).toHaveLength(0);
+    expect(sentTo(OWNER).at(-1)?.body).toContain(`text just ${command} and the number`);
+  });
 
   it.each([
     ["", ""],
@@ -204,12 +216,28 @@ describe("other review fixes", () => {
     expect(h.ofType("system.error").at(-1)).toMatchObject({ metadata: { stage: "assistant_notify" } });
   });
 
-  it("a photo goes to the owner, who takes the conversation over", async () => {
-    await send(JANE, "Hi");
-    expect(await send(JANE, "Here's the damage", { mediaCount: 2 })).toEqual({ kind: "message", forwarded: true });
-    expect(sentTo(OWNER).at(-1)?.body).toContain("[sent 2 photos or files]");
-    expect(conversation()).toMatchObject({ mode: "owner" });
-    expect(h.deps.askAssistant).toHaveBeenCalledTimes(1);
+  it("a photo mid-conversation hands it to the owner with a summary of what was gathered", async () => {
+    await send(JANE, "Need a fence quote");
+    vi.mocked(h.deps.askAssistant).mockResolvedValueOnce({
+      ...ASK_REPLY,
+      action: "handoff",
+      summary: "Fence quote, 45 Oak St Pooler, Saturday morning",
+      label: "Fence quote",
+    });
+    expect(await send(JANE, "Here's the old fence", { mediaCount: 2 })).toEqual({ kind: "assistant", result: "handed_off" });
+    expect(sentTo(OWNER).at(-1)?.body).toBe(
+      '📷 Fence quote: (912) 555-1234 sent 2 photos with: "Here\'s the old fence"\nFence quote, 45 Oak St Pooler, Saturday morning\n\nReply here to text them, or CALL to ring them now.',
+    );
+    // The summary was written from a transcript that mentions the photos; nothing was sent to Jane.
+    expect(vi.mocked(h.deps.askAssistant).mock.calls[1][0].transcript.at(-1)?.text).toContain("Here's the old fence");
+    expect(sentTo(JANE)).toHaveLength(1);
+    expect(conversation()).toMatchObject({ mode: "owner", summary: "Fence quote, 45 Oak St Pooler, Saturday morning" });
+  });
+
+  it("a photo as the first text is simply forwarded", async () => {
+    expect(await send(JANE, "", { mediaCount: 1 })).toEqual({ kind: "message", forwarded: true });
+    expect(sentTo(OWNER).at(-1)?.body).toContain("[sent a photo or file]");
+    expect(h.deps.askAssistant).not.toHaveBeenCalled();
   });
 
   it("the assistant reads the whole 7-day conversation", async () => {

@@ -1,5 +1,6 @@
 import { MAX_AI_TURNS, type AssistantDecision } from "@/lib/ai/assistant";
 import type { Client } from "@/lib/clients/types";
+import { summarizeForOwner } from "@/lib/conversations/summary";
 import type { Conversation, ConversationDeps } from "@/lib/conversations/types";
 import { formatPhoneForDisplay } from "@/lib/phone";
 
@@ -14,9 +15,10 @@ export const HISTORY_WINDOW_HOURS = CONVERSATION_RESET_DAYS * 24;
 export type InboundDeps = MessagingDeps & ConversationDeps;
 
 /**
- * - replied / handed_off: the assistant answered.
- * - superseded: a newer text from the same customer will be answered instead
- *   (its conversation includes this one), so nothing more to do here.
+ * - replied / handed_off: the assistant answered (or summarized for the owner).
+ * - superseded: the customer has texted again since; that newer text is
+ *   either answered by the assistant (which reads this one too) or forwarded
+ *   together with this one, so nothing more to do here.
  * - not_used: forward the text to the owner as usual.
  */
 export type AssistantOutcome = "replied" | "handed_off" | "superseded" | "not_used";
@@ -38,17 +40,19 @@ function isFresh(existing: Conversation | null, deps: InboundDeps): boolean {
 /**
  * Let the AI assistant answer a customer's text, if it's on for this client
  * and this customer. Returns "not_used" when the text should be forwarded to
- * the owner, including whenever Claude fails, so a customer's text is never
- * lost. Throws only before anything was sent (the caller then forwards).
+ * the owner (the forward also carries any earlier unseen texts), including
+ * whenever Claude fails, so a customer's text is never lost. Throws only
+ * before anything was sent (the caller then forwards).
  *
  * The owner hears about every conversation: a heads-up on the first reply,
- * then a summary at handoff (or straight away if it's urgent). Conversations
- * that go quiet before handoff are summarized by the stalled-conversation job.
+ * then a summary at handoff, when a photo arrives, or when the customer goes
+ * quiet (the stalled-conversation job).
  */
 export async function answerWithAssistant(req: AssistantRequest, deps: InboundDeps): Promise<AssistantOutcome> {
   const { client, from } = req;
   const text = req.body.trim();
-  if (!client.active || !client.ai_enabled) {
+  const media = req.mediaCount ?? 0;
+  if (!client.active || !client.ai_enabled || (!text && media === 0)) {
     return "not_used";
   }
   if (await deps.isOptedOut(client.id, from)) {
@@ -60,22 +64,16 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
     return "not_used";
   }
   const fresh = isFresh(existing, deps);
-
   if (existing && !fresh && existing.mode === "owner") {
-    // The owner is handling them: keep the conversation "active" so the
-    // 7-day reset counts from their last text, not from the handoff.
-    await deps.saveConversation({ client_id: client.id, phone: from, mode: "owner", ai_turns: existing.ai_turns });
     return "not_used";
   }
 
-  if ((req.mediaCount ?? 0) > 0 || !text) {
-    // Photos need a person: forward it and let the owner take over.
-    await deps.saveConversation({
-      client_id: client.id,
-      phone: from,
-      mode: "owner",
-      ai_turns: fresh ? 0 : (existing?.ai_turns ?? 0),
-    });
+  if (media > 0) {
+    // Photos need a person. Mid-conversation, hand over with a summary of
+    // what the assistant gathered; otherwise just forward it.
+    if (existing && !fresh && existing.mode === "ai" && existing.ai_turns > 0) {
+      return handOffForPhoto(req, existing, deps);
+    }
     return "not_used";
   }
 
@@ -98,20 +96,24 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
   }
 
   // Claude takes a few seconds: check nothing changed meanwhile.
-  if (await deps.newerInboundExists(client.id, from, req.messageSid)) {
-    // The customer texted again; that text's turn sees both and answers once.
-    return "superseded";
-  }
   if (await deps.isOptedOut(client.id, from)) {
     return "not_used";
+  }
+  const now = await deps.getConversation(client.id, from);
+  if (now && now.updated_at_raw !== existing?.updated_at_raw && now.mode !== "ai") {
+    // The owner took over (or switched the assistant off): they get this text.
+    return "not_used";
+  }
+  if (await deps.newerInboundExists(client.id, from, req.messageSid)) {
+    return "superseded";
   }
 
   const turn = aiTurns + 1;
   const handoff = decision.action === "handoff" || decision.urgent || turn >= MAX_AI_TURNS;
   const summary = handoff ? decision.summary || `Texted: "${text.slice(0, 200)}"` : null;
 
-  // Claim the turn before sending: fails if the owner took over, or another
-  // text was answered, while Claude was thinking.
+  // Claim the turn before sending: fails if anything changed the conversation
+  // since it was read. Then the owner gets the text instead of a stale reply.
   const claimed = await deps.claimConversation(
     {
       client_id: client.id,
@@ -123,8 +125,7 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
     existing?.updated_at_raw ?? null,
   );
   if (!claimed) {
-    const now = await deps.getConversation(client.id, from);
-    return now?.mode === "ai" ? "superseded" : "not_used";
+    return "not_used";
   }
 
   const sent = await sendAndLog(deps, {
@@ -135,16 +136,16 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
     statusCallback: req.smsStatusCallbackUrl,
     metadata: { in_reply_to: req.messageSid, ai_turn: turn, action: handoff ? "handoff" : "reply" },
   });
-  if (sent.status !== "sent") {
+  if (sent.status !== "sent" && !handoff) {
     // Couldn't reach the customer: let the owner see their text instead.
     return "not_used";
   }
 
-  // The reply is out. From here on, never throw: a retry or a forward would
-  // duplicate texts the customer and owner already have.
-  try {
-    const shown = formatPhoneForDisplay(from);
+  // From here on, never throw: a retry or a forward would duplicate texts.
+  const shown = formatPhoneForDisplay(from);
+  await notifySafely(req, deps, async () => {
     if (handoff) {
+      // Sent even if the closing text to the customer failed: the owner must get the details.
       await notifyOwner(deps, {
         client,
         body: `${decision.urgent ? "🚨 URGENT " : "🔥 "}${decision.label}: ${shown}\n${summary}\n\nReply here to text them, or CALL to ring them now.`,
@@ -161,15 +162,53 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
         metadata: { customer_phone: from, in_reply_to: req.messageSid, assistant: true },
       });
     }
+  });
+  return handoff ? "handed_off" : "replied";
+}
+
+/** A photo arrived mid-conversation: summarize what the assistant gathered and hand it to the owner. */
+async function handOffForPhoto(req: AssistantRequest, existing: Conversation, deps: InboundDeps): Promise<AssistantOutcome> {
+  const { client, from } = req;
+  const transcript = await deps.conversationHistory(client.id, from, hoursAgo(deps, HISTORY_WINDOW_HOURS));
+  const { summary, label } = await summarizeForOwner({ client, phone: from, transcript, useClaude: true }, deps);
+
+  const claimed = await deps.claimConversation(
+    { client_id: client.id, phone: from, mode: "owner", ai_turns: existing.ai_turns, summary, handed_off_at: deps.now() },
+    existing.updated_at_raw,
+  );
+  if (!claimed) {
+    return "not_used";
+  }
+
+  const media = req.mediaCount ?? 0;
+  const photos = media === 1 ? "a photo" : `${media} photos`;
+  const caption = req.body.trim() ? ` with: "${req.body.trim().slice(0, 200)}"` : "";
+  let delivered = false;
+  await notifySafely(req, deps, async () => {
+    const result = await notifyOwner(deps, {
+      client,
+      body: `📷 ${label}: ${formatPhoneForDisplay(from)} sent ${photos}${caption}\n${summary}\n\nReply here to text them, or CALL to ring them now.`,
+      purpose: "lead_summary",
+      statusCallback: req.smsStatusCallbackUrl,
+      metadata: { customer_phone: from, label, photo: true, ai_turns: existing.ai_turns },
+    });
+    delivered = result?.status === "sent";
+  });
+  // If the owner couldn't be told, forward the text the usual way as well.
+  return delivered ? "handed_off" : "not_used";
+}
+
+async function notifySafely(req: AssistantRequest, deps: InboundDeps, run: () => Promise<void>): Promise<void> {
+  try {
+    await run();
   } catch (error) {
     await deps.logEvent({
-      client_id: client.id,
+      client_id: req.client.id,
       type: "system.error",
-      contact_phone: from,
+      contact_phone: req.from,
       twilio_sid: req.messageSid,
       body: error instanceof Error ? error.message : String(error),
       metadata: { stage: "assistant_notify" },
     });
   }
-  return handoff ? "handed_off" : "replied";
 }

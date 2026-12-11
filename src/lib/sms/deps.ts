@@ -6,7 +6,9 @@ import {
   conversationHistory,
   getConversation,
   newerInboundExists,
+  recentOwnerTexts,
   saveConversation,
+  unansweredTexts,
 } from "@/lib/conversations/store";
 import { logEvent, recentThreads, wasTextedSince } from "@/lib/events/log";
 import { startCall } from "@/lib/twilio/calls";
@@ -29,6 +31,8 @@ export const liveMessagingDeps: InboundDeps = {
   claimConversation,
   conversationHistory,
   newerInboundExists,
+  unansweredTexts,
+  recentOwnerTexts,
   askAssistant: askClaudeAssistant,
   startCall,
   setAiEnabled,

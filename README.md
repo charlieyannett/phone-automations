@@ -82,6 +82,8 @@ Off by default (`clients.ai_enabled`). When it's on, a customer's text (after a 
 - **The owner takes over by replying** (the reply goes out from the business number, see "Texts in"), by `CALL`, or when the customer sends a photo. After that the assistant stays quiet for that customer and their texts are forwarded. A conversation with no texts either way for 7 days starts fresh with the assistant; `AI OFF <number>` never resets.
 - **If the customer stops replying before handoff**, a scheduled job (`vercel.json` → `stalled-conversations`, every 10 minutes) sends the owner `⏸ <label>: (912) 555-1234 (stopped replying)` with a summary after 30 quiet minutes, and hands the conversation over. Nothing is sent to the customer. The route needs `CRON_SECRET`.
 - **Overlapping texts:** if the customer sends two texts quickly, only the newest is answered (its turn sees both). The assistant re-checks STOP and owner takeover after Claude answers, and claims its turn with a compare-and-set write, so a reply never goes out after the owner has stepped in.
+- **No text is ever lost:** every forward to the owner also carries the customer's earlier texts that nobody has answered or seen yet, so a text the assistant set aside for a newer one still reaches the owner if that newer one ends up forwarded (a photo, a Claude failure, the owner taking over).
+- **Photos:** a photo mid-conversation hands it to the owner with a summary of what the assistant gathered (`📷 <label>: (912) 555-1234 sent a photo`); a photo as the first text is simply forwarded.
 - **Fails safe:** if Claude errors or takes longer than 10 s, the customer's text is forwarded to the owner as usual and a `system.error` (`stage` = `assistant`) is logged. STOP/START/HELP and opted-out customers never reach the assistant.
 - Uses `claude-opus-5-5` at low effort with structured output and Anthropic's server-side refusal fallback. Needs `ANTHROPIC_API_KEY`.
 - State is in `conversations` (one row per client + customer: `mode` = `ai` or `owner`, `ai_turns`, `summary`). Texts are logged as `sms.outbound` with `purpose` = `ai_reply` (to the customer) and `lead_summary` (to the owner).
@@ -109,7 +111,7 @@ update clients set ai_enabled = true, ai_profile = '{
 | `AI OFF` / `AI ON` | Turns the assistant off or on for the whole line |
 | `AI OFF 9125551234` / `AI ON 9125551234` | Keeps the assistant away from one customer for good, or hands them back to it |
 
-A command only counts when it's followed by nothing or just a phone number: "Done, see you 12/21 at 8:00" or "Call (912) 555-0187, ask for Sarah" are passed on to the customer as replies. Tapback reactions ("Liked “…”") are ignored, and a pasted copy of one of the app's own texts is never passed on.
+A command only counts when it's followed by nothing or just a phone number. "Done, see you 12/21 at 8:00" or "Call 911 if it floods" are passed on to the customer as replies. A command word with a full number *and* more words ("DONE 9125559876 thanks", "Call (912) 555-0187, ask for Sarah") is refused with a note, never passed on, because it would hand one customer another's number. Tapback reactions ("Liked “…”") are ignored, and anything quoting or copying one of the app's own texts, in any language, is refused.
 
 ## Local setup
 

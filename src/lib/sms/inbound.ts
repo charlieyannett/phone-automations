@@ -6,8 +6,8 @@ import { getTemplate, renderTemplate, type TemplateKey } from "@/lib/templates";
 import { answerWithAssistant, type AssistantOutcome, type InboundDeps } from "./assistant-flow";
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
 import { handleDoneCommand, parseOwnerCommand, type DoneResult } from "./owner-commands";
-import { handleOwnerReply, type OwnerReplyResult } from "./owner-reply";
-import { isReaction } from "./owner-text-guards";
+import { handleOwnerReply, makeTell, type OwnerReplyResult } from "./owner-reply";
+import { isReaction, malformedCommand } from "./owner-text-guards";
 import {
   handleAiCommand,
   handleCallCommand,
@@ -130,6 +130,15 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps
     if (ai) {
       return { kind: "owner_ai", result: await handleAiCommand({ ...context, ...ai }, deps) };
     }
+    const malformed = malformedCommand(body);
+    if (malformed) {
+      // e.g. "DONE 9125559876 thanks": never pass a command with a customer's number on to someone else.
+      await makeTell(deps, client, { messageSid, smsStatusCallbackUrl: req.smsStatusCallbackUrl })(
+        `Nothing was sent. To use ${malformed}, text just ${malformed} and the number, like: ${malformed} 9125551234. To give a customer a number, start your reply with their number first.`,
+        { reason: "malformed_command" },
+      );
+      return { kind: "owner_reply", result: "malformed_command" };
+    }
     const result = await handleOwnerReply(
       {
         client,
@@ -163,7 +172,41 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps
     });
   }
 
-  return { kind: "message", forwarded: await forwardToOwner(req, from, deps) };
+  const forwarded = await forwardToOwner(req, from, deps);
+  if (body.trim() || (req.mediaCount ?? 0) > 0) {
+    await settleAfterForward(client, from, messageSid, deps);
+  }
+  return { kind: "message", forwarded };
+}
+
+/**
+ * The owner now has this customer's text, so they're handling the
+ * conversation: an assistant conversation becomes the owner's, and the
+ * conversation's last-activity time moves on (the 7-day reset and the
+ * stalled-conversation job both count from it). A customer set to AI OFF
+ * stays off. Never throws: the text has already been forwarded.
+ */
+async function settleAfterForward(client: Client, from: string, messageSid: string, deps: InboundDeps): Promise<void> {
+  try {
+    const existing = await deps.getConversation(client.id, from);
+    if (existing) {
+      await deps.saveConversation({
+        client_id: client.id,
+        phone: from,
+        mode: existing.mode === "off" ? "off" : "owner",
+        ai_turns: existing.ai_turns,
+      });
+    }
+  } catch (error) {
+    await deps.logEvent({
+      client_id: client.id,
+      type: "system.error",
+      contact_phone: from,
+      twilio_sid: messageSid,
+      body: error instanceof Error ? error.message : String(error),
+      metadata: { stage: "settle_after_forward" },
+    });
+  }
 }
 
 /**
@@ -172,16 +215,33 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps
  * like call forwarding, it's the owner's own line, not an automated text to
  * the customer.
  */
-async function forwardToOwner(req: InboundSmsRequest, from: string, deps: MessagingDeps): Promise<boolean> {
+async function forwardToOwner(req: InboundSmsRequest, from: string, deps: InboundDeps): Promise<boolean> {
   const text = req.body.trim();
   const media = req.mediaCount ?? 0;
   if (!text && media === 0) {
     return false;
   }
 
+  // Earlier texts nobody has answered or seen yet (e.g. one the assistant
+  // set aside for this newer text) travel with this one, so none is lost.
+  let earlier: string[] = [];
+  try {
+    earlier = await deps.unansweredTexts(req.client.id, from, req.messageSid);
+  } catch (error) {
+    await deps.logEvent({
+      client_id: req.client.id,
+      type: "system.error",
+      contact_phone: from,
+      twilio_sid: req.messageSid,
+      body: error instanceof Error ? error.message : String(error),
+      metadata: { stage: "unanswered_texts" },
+    });
+  }
+
   const lines = [`Text from ${formatPhoneForDisplay(from)}:`];
-  if (text) {
-    lines.push(text.length > MAX_FORWARDED_CHARS ? `${text.slice(0, MAX_FORWARDED_CHARS).trimEnd()}…` : text);
+  const combined = [...earlier, text].filter(Boolean).join("\n");
+  if (combined) {
+    lines.push(combined.length > MAX_FORWARDED_CHARS ? `${combined.slice(0, MAX_FORWARDED_CHARS).trimEnd()}…` : combined);
   }
   if (media > 0) {
     lines.push(media === 1 ? "[sent a photo or file]" : `[sent ${media} photos or files]`);

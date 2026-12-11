@@ -186,7 +186,7 @@ describe("handleInboundSms: owner DONE <phone>", () => {
 
   it.each([
     ["DONE", "invalid_number", "Couldn't read that number"],
-    ["DONE 555", "invalid_number", "Couldn't read that number"],
+    ["DONE 5551234", "invalid_number", "Couldn't read that number"],
     ["DONE 9125550100", "invalid_number", "Couldn't read that number"], // the owner's own cell
   ])("%j -> %s", async (body, status, notice) => {
     const result = await handleInboundSms(fromOwner(body), h.deps);

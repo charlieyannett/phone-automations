@@ -1,4 +1,5 @@
 import type { TranscriptLine } from "@/lib/ai/assistant";
+import { classifyKeyword } from "@/lib/compliance/keywords";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "./types";
@@ -136,17 +137,92 @@ export async function newerInboundExists(clientId: string, phone: string, messag
 
   const { data, error } = await supabase
     .from("events")
-    .select("id")
+    .select("body")
     .eq("client_id", clientId)
     .eq("type", "sms.inbound")
     .eq("contact_phone", phone)
     .gt("created_at", ownAt)
     .neq("twilio_sid", messageSid)
-    .limit(1);
+    .limit(10);
   if (error) {
     throw new Error(`Inbound lookup failed: ${error.message}`);
   }
-  return (data?.length ?? 0) > 0;
+  // STOP / HELP / START are answered by the compliance handler, never by the
+  // assistant, so they don't take over answering this text.
+  return (data ?? []).some((row) => !classifyKeyword(row.body as string | null));
+}
+
+/** How far back a forward looks for the customer's earlier, unseen texts. */
+const UNANSWERED_WINDOW_HOURS = 24;
+
+/**
+ * The customer's texts since the business last replied to them or the owner
+ * last saw their messages (a forward or a summary), oldest first, leaving out
+ * `excludeSid` and compliance keywords. A forward includes these, so a text
+ * the assistant set aside for a newer one is never lost.
+ */
+export async function unansweredTexts(clientId: string, phone: string, excludeSid: string): Promise<string[]> {
+  const supabase = createSupabaseAdminClient();
+  const since = new Date(Date.now() - UNANSWERED_WINDOW_HOURS * 60 * 60 * 1000);
+  const { data, error } = await supabase
+    .from("events")
+    .select("type, status, body, twilio_sid, contact_phone, metadata")
+    .eq("client_id", clientId)
+    .in("type", ["sms.inbound", "sms.outbound"])
+    .or(`contact_phone.eq.${phone},metadata->>customer_phone.eq.${phone}`)
+    .gte("created_at", since.toISOString())
+    .order("created_at", { ascending: false })
+    .limit(40);
+  if (error) {
+    throw new Error(`Unanswered texts lookup failed: ${error.message}`);
+  }
+  return collectUnanswered(data ?? [], phone, excludeSid);
+}
+
+/** Shared with the test harness: walk events newest first until the customer was last answered or seen. */
+export function collectUnanswered(
+  rowsNewestFirst: { type: string; status?: string | null; body?: string | null; twilio_sid?: string | null; contact_phone?: string | null; metadata?: Record<string, unknown> | null }[],
+  phone: string,
+  excludeSid: string,
+): string[] {
+  const texts: string[] = [];
+  for (const row of rowsNewestFirst) {
+    const metadata = row.metadata ?? {};
+    if (row.type === "sms.inbound" && row.contact_phone === phone) {
+      if (row.twilio_sid === excludeSid) continue;
+      const body = (row.body ?? "").trim();
+      if (classifyKeyword(body)) continue;
+      const media = Number(metadata.media_count ?? 0);
+      const note = media > 0 ? `[sent ${media === 1 ? "a photo or file" : `${media} photos or files`}]` : "";
+      const text = [body, note].filter(Boolean).join(" ");
+      if (text) texts.push(text);
+      continue;
+    }
+    if (row.type !== "sms.outbound" || row.status === "failed") continue;
+    const purpose = typeof metadata.purpose === "string" ? metadata.purpose : "";
+    const answered = row.contact_phone === phone && BUSINESS_PURPOSES.has(purpose);
+    const seenByOwner = metadata.customer_phone === phone && (purpose === "customer_forward" || purpose === "lead_summary");
+    if (answered || seenByOwner) break;
+  }
+  return texts.reverse();
+}
+
+/** Bodies of texts sent to the owner recently, to recognize reactions to and copies of them. */
+export async function recentOwnerTexts(clientId: string, ownerPhone: string, since: Date): Promise<string[]> {
+  const supabase = createSupabaseAdminClient();
+  const { data, error } = await supabase
+    .from("events")
+    .select("body")
+    .eq("client_id", clientId)
+    .eq("type", "sms.outbound")
+    .eq("contact_phone", ownerPhone)
+    .gte("created_at", since.toISOString())
+    .order("created_at", { ascending: false })
+    .limit(100);
+  if (error) {
+    throw new Error(`Owner texts lookup failed: ${error.message}`);
+  }
+  return (data ?? []).map((row) => (row.body as string | null) ?? "").filter(Boolean);
 }
 
 /** Assistant conversations with no activity since `before`: the customer stopped replying before handoff. */

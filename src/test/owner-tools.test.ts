@@ -101,7 +101,7 @@ describe("owner CALL and AI commands", () => {
   });
 
   it("CALL with a number it can't read says how to use it", async () => {
-    expect(await fromOwner("CALL 123")).toEqual({ kind: "owner_call", result: "invalid_number" });
+    expect(await fromOwner("CALL 91255512")).toEqual({ kind: "owner_call", result: "invalid_number" });
     expect(h.calls).toHaveLength(0);
     expect(lastNotice()).toContain("CALL 9125551234");
   });

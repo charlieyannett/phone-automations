@@ -58,8 +58,12 @@ export type ConversationDeps = {
   claimConversation(update: ConversationUpdate, expectedUpdatedAt: string | null): Promise<boolean>;
   /** The texts with this customer since `since`, oldest first. */
   conversationHistory(clientId: string, phone: string, since: Date): Promise<TranscriptLine[]>;
-  /** Has this customer texted again since the text with this MessageSid? */
+  /** Has this customer texted again (not a compliance keyword) since the text with this MessageSid? */
   newerInboundExists(clientId: string, phone: string, messageSid: string): Promise<boolean>;
+  /** The customer's earlier texts nobody has answered or forwarded yet, oldest first. */
+  unansweredTexts(clientId: string, phone: string, excludeSid: string): Promise<string[]>;
+  /** Bodies of texts recently sent to the owner (to spot reactions to them and copies of them). */
+  recentOwnerTexts(clientId: string, ownerPhone: string, since: Date): Promise<string[]>;
   askAssistant: AskAssistant;
   /** Place an outbound call; Twilio fetches TwiML from `url` when it's answered. */
   startCall(input: { to: string; from: string; url: string }): Promise<StartCallResult>;
