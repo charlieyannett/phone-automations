@@ -1,4 +1,5 @@
 import type { Client } from "@/lib/clients/types";
+import type { ConversationDeps } from "@/lib/conversations/types";
 import { formatPhoneForDisplay, isTextablePhone, normalizePhone } from "@/lib/phone";
 
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
@@ -33,6 +34,86 @@ export type OwnerReplyResult =
   | "too_long"
   | "opted_out";
 
+export type OwnerDeps = MessagingDeps & Pick<ConversationDeps, "saveConversation" | "getConversation">;
+
+/** Text the owner a note from the business number (only when something needs their attention). */
+export function makeTell(
+  deps: MessagingDeps,
+  client: Client,
+  context: { messageSid: string; smsStatusCallbackUrl?: string },
+) {
+  return (body: string, metadata: Record<string, unknown> = {}) =>
+    notifyOwner(deps, {
+      client,
+      body,
+      purpose: "owner_notice",
+      statusCallback: context.smsStatusCallbackUrl,
+      metadata: { in_reply_to: context.messageSid, ...metadata },
+    });
+}
+
+export type Target = { phone: string; routedBy: "number" | "latest"; rest: string };
+
+/**
+ * Work out which customer the owner means. Starting with a phone number picks
+ * that customer; otherwise it's whoever the owner was last dealing with,
+ * unless two customers were active close together. On a refusal the owner
+ * has already been told why, with `hint.example` (how to name a customer) or
+ * `hint.pick` followed by the numbers to choose from.
+ */
+export async function resolveTarget(
+  client: Client,
+  body: string,
+  deps: MessagingDeps,
+  tell: ReturnType<typeof makeTell>,
+  hint: { example: string; pick: string },
+): Promise<Target | "invalid_number" | "no_recent_customer" | "ambiguous"> {
+  const addressed = parseLeadingNumber(body);
+  if (addressed) {
+    const phone = normalizePhone(addressed.number);
+    if (
+      !phone ||
+      !isTextablePhone(phone) ||
+      phone === normalizePhone(client.owner_cell) ||
+      phone === normalizePhone(client.twilio_number)
+    ) {
+      await tell(`Couldn't read that number, so nothing was sent. ${hint.example}`, { reason: "invalid_number" });
+      return "invalid_number";
+    }
+    return { phone, routedBy: "number", rest: addressed.message };
+  }
+
+  const threads = await deps.recentThreads(client.id, hoursAgo(deps, REPLY_WINDOW_HOURS));
+  const latest = threads[0];
+  if (!latest) {
+    await tell(`No customer has texted in the last ${REPLY_WINDOW_HOURS / 24} days, so that wasn't sent. ${hint.example}`, {
+      reason: "no_recent_customer",
+    });
+    return "no_recent_customer";
+  }
+
+  if (latest.kind === "customer") {
+    const cutoff = latest.at.getTime() - CLOSE_TOGETHER_MINUTES * 60 * 1000;
+    const others = [
+      ...new Set(threads.filter((t) => t.at.getTime() >= cutoff && t.phone !== latest.phone).map((t) => t.phone)),
+    ];
+    if (others.length > 0) {
+      const choices = [latest.phone, ...others].slice(0, 3).map(formatPhoneForDisplay).join(" or ");
+      await tell(`More than one customer texted around the same time, so that wasn't sent. ${hint.pick}: ${choices}`, {
+        reason: "ambiguous",
+      });
+      return "ambiguous";
+    }
+  }
+
+  return { phone: latest.phone, routedBy: "latest", rest: body.trim() };
+}
+
+const REPLY_HINT = {
+  example: "Start with their number, like: 9125551234 On my way",
+  pick: "Start your message with their number",
+};
+
 export type OwnerReplyRequest = {
   client: Client;
   body: string;
@@ -42,77 +123,24 @@ export type OwnerReplyRequest = {
   smsStatusCallbackUrl?: string;
 };
 
-const HOW_TO = "Start with their number, like: 9125551234 On my way";
-
 /**
- * The owner texted the business number (and it wasn't STOP/HELP or DONE).
+ * The owner texted the business number (and it wasn't a keyword or command).
  * Pass it on to a customer from the business number, so customers only ever
- * see one number. Starting with a phone number picks the customer; a plain
- * reply goes to whoever the owner was last texting with, unless two customers
- * were active close together. Anything not sent gets a note back to the owner.
+ * see one number, and take that conversation over from the assistant.
+ * Anything not sent gets a note back to the owner.
  */
-export async function handleOwnerReply(req: OwnerReplyRequest, deps: MessagingDeps): Promise<OwnerReplyResult> {
+export async function handleOwnerReply(req: OwnerReplyRequest, deps: OwnerDeps): Promise<OwnerReplyResult> {
   const { client } = req;
   const media = req.mediaCount ?? 0;
-  const tell = (body: string, metadata: Record<string, unknown> = {}) =>
-    notifyOwner(deps, {
-      client,
-      body,
-      purpose: "owner_notice",
-      statusCallback: req.smsStatusCallbackUrl,
-      metadata: { in_reply_to: req.messageSid, ...metadata },
-    });
+  const tell = makeTell(deps, client, req);
 
-  let target: string;
-  let message: string;
-  let routedBy: "number" | "latest";
-
-  const addressed = parseLeadingNumber(req.body);
-  if (addressed) {
-    const phone = normalizePhone(addressed.number);
-    if (
-      !phone ||
-      !isTextablePhone(phone) ||
-      phone === normalizePhone(client.owner_cell) ||
-      phone === normalizePhone(client.twilio_number)
-    ) {
-      await tell(`Couldn't read that number, so nothing was sent. ${HOW_TO}`, { reason: "invalid_number" });
-      return "invalid_number";
-    }
-    target = phone;
-    message = addressed.message;
-    routedBy = "number";
-  } else {
-    const threads = await deps.recentThreads(client.id, hoursAgo(deps, REPLY_WINDOW_HOURS));
-    const latest = threads[0];
-    if (!latest) {
-      await tell(`No customer has texted in the last ${REPLY_WINDOW_HOURS / 24} days, so that wasn't sent. ${HOW_TO}`, {
-        reason: "no_recent_customer",
-      });
-      return "no_recent_customer";
-    }
-
-    if (latest.kind === "customer") {
-      const cutoff = latest.at.getTime() - CLOSE_TOGETHER_MINUTES * 60 * 1000;
-      const others = [
-        ...new Set(threads.filter((t) => t.at.getTime() >= cutoff && t.phone !== latest.phone).map((t) => t.phone)),
-      ];
-      if (others.length > 0) {
-        const choices = [latest.phone, ...others].slice(0, 3).map(formatPhoneForDisplay).join(" or ");
-        await tell(
-          `More than one customer texted around the same time, so that wasn't sent. Start your message with their number: ${choices}`,
-          { reason: "ambiguous" },
-        );
-        return "ambiguous";
-      }
-    }
-
-    target = latest.phone;
-    message = req.body.trim();
-    routedBy = "latest";
+  const target = await resolveTarget(client, req.body, deps, tell, REPLY_HINT);
+  if (typeof target === "string") {
+    return target;
   }
 
-  const shown = formatPhoneForDisplay(target);
+  const message = target.rest;
+  const shown = formatPhoneForDisplay(target.phone);
 
   if (!message) {
     await tell(
@@ -129,7 +157,7 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: MessagingDe
     });
     return "too_long";
   }
-  if (await deps.isOptedOut(client.id, target)) {
+  if (await deps.isOptedOut(client.id, target.phone)) {
     await tell(`${shown} has opted out of texts (they replied STOP), so your message wasn't sent. Call them instead.`, {
       reason: "opted_out",
     });
@@ -138,21 +166,33 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: MessagingDe
 
   const sent = await sendAndLog(deps, {
     client,
-    to: target,
+    to: target.phone,
     body: message,
     purpose: "owner_reply",
     statusCallback: req.smsStatusCallbackUrl,
-    metadata: { in_reply_to: req.messageSid, routed_by: routedBy },
+    metadata: { in_reply_to: req.messageSid, routed_by: target.routedBy },
   });
 
   if (sent.status !== "sent") {
     await tell(`Couldn't send your text to ${shown}. Try again, or call them.`, { reason: "failed" });
     return "failed";
   }
+
+  await takeOver(client, target.phone, deps);
+
   if (media > 0) {
     await tell(`Sent your text to ${shown}. Photos can't be passed on yet, so the photo wasn't included.`, {
       reason: "media_dropped",
     });
   }
   return "sent";
+}
+
+/** The owner is now handling this customer: the assistant stays quiet for them. */
+export async function takeOver(client: Client, phone: string, deps: OwnerDeps): Promise<void> {
+  const existing = await deps.getConversation(client.id, phone);
+  if (existing?.mode === "owner") {
+    return;
+  }
+  await deps.saveConversation({ client_id: client.id, phone, mode: "owner", ai_turns: existing?.ai_turns ?? 0 });
 }

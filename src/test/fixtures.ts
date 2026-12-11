@@ -12,6 +12,8 @@ export function makeClient(overrides: Partial<Client> = {}): Client {
     screen_calls: false,
     timezone: "America/New_York",
     active: true,
+    ai_enabled: false,
+    ai_profile: {},
     ...overrides,
   };
 }

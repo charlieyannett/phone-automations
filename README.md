@@ -64,13 +64,48 @@ Everything texted to a client's number is logged as `sms.inbound`, then handled 
    - there's no review link;
    - the customer opted out;
    - the customer already got a request in the last 30 days.
-3. **Anything else from a customer is forwarded to the owner's cell** from the business number. The forward reads `Text from (912) 555-1234:`, then the message (up to 1,000 characters; photos are noted), then "Reply here to answer them." Replies to the missed-call and lead texts reach a person this way. Forwards still go out when the client is inactive, because it's the owner's own line.
+3. **Anything else from a customer** is answered by the **AI assistant** when it's on for the client (see below); otherwise it's **forwarded to the owner's cell** from the business number. The forward reads `Text from (912) 555-1234:`, then the message (up to 1,000 characters; photos are noted), then "Reply here to answer them." Replies to the missed-call and lead texts reach a person this way. Forwards still go out when the client is inactive, because it's the owner's own line.
 4. **Anything else from the owner's cell is passed on to a customer** from the business number, so customers only ever see one number and the owner's cell stays private (`purpose` = `owner_reply`):
    - **Starts with a phone number** (`9125551234 On my way`, `(912) 555-1234: On my way`): sent to that number, without the number.
    - **A plain reply** goes to whoever the owner was last texting with in the last 72 hours: the latest forwarded customer, or the customer the owner last replied to.
    - **Two customers close together:** if another customer texted within 30 minutes of the latest one and the owner hasn't picked either, nothing is sent and the owner is asked to start with the number.
    - The owner gets a text back only when something wasn't sent: no recent customer, a number it can't read, the customer opted out, too long (1,000 characters), or a send failure. Photos aren't passed on yet (the words are, and the owner is told).
    - "Done, see you Tuesday" is a reply. Only `DONE` followed by a number (or bare `DONE`) is the review command.
+
+## AI text assistant
+
+Off by default (`clients.ai_enabled`). When it's on, a customer's text (after a missed call, a website lead, or out of the blue) is answered by Claude as the business, from the business number:
+
+- It replies in one or two short sentences, answers what it can from the client's `ai_profile`, and asks the profile's `questions` one at a time. It only states facts that are in the profile; prices, times and anything else it isn't sure of are left for the owner.
+- **The owner hears about every new conversation:** a heads-up on the assistant's first reply ("New text from (912) 555-1234: … The assistant is replying"), then a **summary at handoff**: `🔥 Seller lead: (912) 555-1234` plus one to three lines, and "Reply here to text them, or CALL to ring them now." Urgent texts are handed off at once and marked 🚨.
+- It hands off when it has the main details, when the customer asks for a person or is upset, after its 6th reply at most, or straight away if it's urgent.
+- **The owner takes over by replying** (the reply goes out from the business number, see "Texts in"). After a handoff or an owner reply the assistant stays quiet for that customer; their texts are forwarded. A customer who's been quiet for 7 days starts fresh.
+- **Fails safe:** if Claude errors or takes longer than 10 s, the customer's text is forwarded to the owner as usual and a `system.error` (`stage` = `assistant`) is logged. STOP/START/HELP and opted-out customers never reach the assistant.
+- Uses `claude-opus-5-5` at low effort with structured output and Anthropic's server-side refusal fallback. Needs `ANTHROPIC_API_KEY`.
+- State is in `conversations` (one row per client + customer: `mode` = `ai` or `owner`, `ai_turns`, `summary`). Texts are logged as `sms.outbound` with `purpose` = `ai_reply` (to the customer) and `lead_summary` (to the owner).
+
+`ai_profile` fields (all optional text): `owner_name`, `about`, `services`, `service_area`, `hours`, `pricing`, `faqs`, `questions` (array), `tone`, `urgent`, `avoid`. Example:
+
+```sql
+update clients set ai_enabled = true, ai_profile = '{
+  "owner_name": "Mike",
+  "about": "Family-owned plumbing company in Savannah.",
+  "service_area": "Savannah, Pooler, Richmond Hill",
+  "hours": "Mon-Fri 8am-5pm, emergencies 24/7",
+  "questions": ["What is the problem?", "What is the address?", "When would you like someone out?"],
+  "urgent": "flooding, burst pipes, no water, gas smell"
+}' where twilio_number = '+1TWILIONUMBER';
+```
+
+### Owner commands (texted to the business number from the owner's cell)
+
+| Text | Does |
+| --- | --- |
+| *(any message)* | Sent to the customer you were last dealing with, from the business number. Start with a number to pick someone: `9125551234 On my way` |
+| `CALL` / `CALL 9125551234` | Your phone rings from the business number; press 1 and you're connected to the customer, who sees the business number |
+| `DONE 9125551234` | Sends that customer the review request |
+| `AI OFF` / `AI ON` | Turns the assistant off or on for the whole line |
+| `AI OFF 9125551234` / `AI ON 9125551234` | Keeps the assistant away from one customer, or hands them back to it |
 
 ## Local setup
 
@@ -88,6 +123,7 @@ Fill in `.env.local` (it is gitignored; never commit real secrets):
 | --- | --- |
 | `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Twilio Console → Account Info (home page) |
+| `ANTHROPIC_API_KEY` | Claude Console (console.anthropic.com) → API keys. Only needed for the AI assistant |
 | `PUBLIC_BASE_URL` | Optional. Your ngrok URL locally; your production domain on Vercel if signature checks fail |
 
 **Database:** the schema is already applied to the Supabase project **Phone Automations** (`ehuzkynfvsoisxlidczv`, us-east-1). The file names in `supabase/migrations/` match that project's migration history. To set up a fresh project instead, run the files in order in the Supabase SQL editor, or with the Supabase CLI linked to that project:

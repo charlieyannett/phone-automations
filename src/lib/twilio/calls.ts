@@ -14,3 +14,24 @@ export async function wasForwardedLegAnswered(parentCallSid: string): Promise<bo
   const children = await client.calls.list({ parentCallSid, limit: 20 });
   return children.some((call) => call.status === "completed" || call.status === "in-progress");
 }
+
+/**
+ * Place an outbound call. Twilio fetches TwiML from `url` (POST, signed)
+ * once the callee answers. Used by the owner's CALL command.
+ */
+export async function startCall(input: {
+  to: string;
+  from: string;
+  url: string;
+}): Promise<{ ok: true; sid: string } | { ok: false; error: string }> {
+  const client = getTwilioClient();
+  if (!client) {
+    return { ok: false, error: "Twilio is not configured" };
+  }
+  try {
+    const call = await client.calls.create({ to: input.to, from: input.from, url: input.url, method: "POST", timeout: 25 });
+    return { ok: true, sid: call.sid };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}

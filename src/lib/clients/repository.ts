@@ -34,3 +34,12 @@ export async function getClientById(id: string): Promise<Client | null> {
 
   return (data as Client | null) ?? null;
 }
+
+/** Turn the AI assistant on or off for a client (owner's AI ON / AI OFF). */
+export async function setAiEnabled(clientId: string, enabled: boolean): Promise<void> {
+  const supabase = createSupabaseAdminClient();
+  const { error } = await supabase.from("clients").update({ ai_enabled: enabled }).eq("id", clientId);
+  if (error) {
+    throw new Error(`Updating ai_enabled failed: ${error.message}`);
+  }
+}

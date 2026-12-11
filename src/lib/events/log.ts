@@ -93,8 +93,8 @@ export async function wasTextedSince(
 }
 
 /**
- * Recent customer texts forwarded to the owner and owner replies passed on
- * to customers, newest first. Used to work out who a plain owner reply is for.
+ * Recent customer texts forwarded to the owner, assistant lead summaries and
+ * owner replies passed on to customers, newest first. Used to work out who a plain owner reply is for.
  */
 export async function recentThreads(clientId: string, since: Date): Promise<ThreadActivity[]> {
   const supabase = createSupabaseAdminClient();
@@ -103,7 +103,7 @@ export async function recentThreads(clientId: string, since: Date): Promise<Thre
     .select("contact_phone, metadata, created_at")
     .eq("client_id", clientId)
     .eq("type", "sms.outbound")
-    .in("metadata->>purpose", ["customer_forward", "owner_reply"])
+    .in("metadata->>purpose", ["customer_forward", "lead_summary", "owner_reply"])
     .neq("status", "failed")
     .gte("created_at", since.toISOString())
     .order("created_at", { ascending: false })
@@ -116,7 +116,8 @@ export async function recentThreads(clientId: string, since: Date): Promise<Thre
   const activity: ThreadActivity[] = [];
   for (const row of data ?? []) {
     const metadata = (row.metadata ?? {}) as Record<string, unknown>;
-    const isForward = metadata.purpose === "customer_forward";
+    // Forwards and assistant summaries are both "a customer needs you".
+    const isForward = metadata.purpose === "customer_forward" || metadata.purpose === "lead_summary";
     const phone = isForward ? metadata.customer_phone : row.contact_phone;
     if (typeof phone === "string" && phone) {
       activity.push({ phone, at: new Date(row.created_at as string), kind: isForward ? "customer" : "owner" });

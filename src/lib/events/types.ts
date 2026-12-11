@@ -25,7 +25,9 @@ export type SmsPurpose =
   | "start_confirmation"
   | "owner_notice"
   | "customer_forward"
-  | "owner_reply";
+  | "owner_reply"
+  | "ai_reply"
+  | "lead_summary";
 
 export type NewEvent = {
   client_id: string;

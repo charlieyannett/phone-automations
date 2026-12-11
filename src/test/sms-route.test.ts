@@ -55,6 +55,7 @@ describe("POST /api/twilio/sms", () => {
         body: "STOP",
         mediaCount: 0,
         smsStatusCallbackUrl: "https://app.example.com/api/twilio/sms/status",
+        publicBaseUrl: "https://app.example.com",
       },
       {},
     );

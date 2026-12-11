@@ -6,8 +6,13 @@ import { emptyMessagingTwiml, twimlResponse } from "@/lib/twilio/twiml";
 import { verifyTwilioWebhook } from "@/lib/twilio/webhook";
 
 export const runtime = "nodejs";
+// The assistant waits up to 10 s for Claude; leave headroom.
+export const maxDuration = 30;
 
-/** Number -> "A message comes in": STOP / START / HELP, owner DONE commands, customer replies forwarded to the owner. */
+/**
+ * Number -> "A message comes in": STOP / START / HELP, owner commands and
+ * replies, and customer texts (answered by the AI assistant or forwarded).
+ */
 export async function POST(request: Request) {
   const verified = await verifyTwilioWebhook(request);
   if (!verified.ok) {
@@ -40,6 +45,7 @@ export async function POST(request: Request) {
         body: params.Body ?? "",
         mediaCount: Number.parseInt(params.NumMedia ?? "0", 10) || 0,
         smsStatusCallbackUrl: `${baseUrl}/api/twilio/sms/status`,
+        publicBaseUrl: baseUrl,
       },
       liveMessagingDeps,
     );

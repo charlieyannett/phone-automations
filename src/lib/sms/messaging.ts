@@ -79,7 +79,7 @@ export async function notifyOwner(
   input: {
     client: Client;
     body: string;
-    purpose: "owner_notice" | "customer_forward";
+    purpose: "owner_notice" | "customer_forward" | "lead_summary";
     statusCallback?: string;
     metadata?: Record<string, unknown>;
   },

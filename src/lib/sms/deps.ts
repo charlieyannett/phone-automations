@@ -1,11 +1,15 @@
+import { askClaudeAssistant } from "@/lib/ai/claude";
+import { setAiEnabled } from "@/lib/clients/repository";
 import { addOptOut, isOptedOut, removeOptOut } from "@/lib/compliance/opt-outs";
+import { conversationHistory, getConversation, saveConversation } from "@/lib/conversations/store";
 import { logEvent, recentThreads, wasTextedSince } from "@/lib/events/log";
+import { startCall } from "@/lib/twilio/calls";
 import { sendSms } from "@/lib/twilio/send-sms";
 
-import type { MessagingDeps } from "./messaging";
+import type { InboundDeps } from "./assistant-flow";
 
-/** Production wiring: Supabase for state, Twilio for texts. */
-export const liveMessagingDeps: MessagingDeps = {
+/** Production wiring: Supabase for state, Twilio for texts and calls, Claude for the assistant. */
+export const liveMessagingDeps: InboundDeps = {
   isOptedOut,
   addOptOut,
   removeOptOut,
@@ -14,4 +18,10 @@ export const liveMessagingDeps: MessagingDeps = {
   sendSms,
   logEvent,
   now: () => new Date(),
+  getConversation,
+  saveConversation,
+  conversationHistory,
+  askAssistant: askClaudeAssistant,
+  startCall,
+  setAiEnabled,
 };

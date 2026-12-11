@@ -3,9 +3,18 @@ import { classifyKeyword } from "@/lib/compliance/keywords";
 import { formatPhoneForDisplay, normalizePhone } from "@/lib/phone";
 import { getTemplate, renderTemplate, type TemplateKey } from "@/lib/templates";
 
+import { answerWithAssistant, type AssistantOutcome, type InboundDeps } from "./assistant-flow";
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
 import { handleDoneCommand, parseOwnerCommand, type DoneResult } from "./owner-commands";
 import { handleOwnerReply, type OwnerReplyResult } from "./owner-reply";
+import {
+  handleAiCommand,
+  handleCallCommand,
+  parseAiCommand,
+  parseCallCommand,
+  type AiCommandResult,
+  type CallResult,
+} from "./owner-tools";
 
 /** At most one HELP reply per number in this window, so two auto-responders can't loop. */
 export const HELP_REPLY_COOLDOWN_HOURS = 1 / 6; // 10 minutes
@@ -23,6 +32,8 @@ export type InboundSmsRequest = {
   mediaCount?: number;
   /** Absolute URL for SMS delivery callbacks. */
   smsStatusCallbackUrl?: string;
+  /** This app's public base URL (for calls the CALL command places). */
+  publicBaseUrl?: string;
 };
 
 export type InboundSmsResult =
@@ -30,17 +41,21 @@ export type InboundSmsResult =
   | { kind: "help"; replied: boolean }
   | { kind: "owner_command"; result: DoneResult }
   | { kind: "owner_reply"; result: OwnerReplyResult }
+  | { kind: "owner_call"; result: CallResult }
+  | { kind: "owner_ai"; result: AiCommandResult }
+  | { kind: "assistant"; result: Exclude<AssistantOutcome, "not_used"> }
   | { kind: "message"; forwarded: boolean }
   | { kind: "ignored"; reason: "sender_unreadable" };
 
 /**
  * A text arrived on a client's number. Order matters:
  * 1. compliance keywords (STOP / START / HELP) from anyone, including the owner;
- * 2. from the owner's cell: `DONE <phone>`, otherwise a reply passed on to a
- *    customer from the business number;
- * 3. anything else from a customer is forwarded to the owner's cell.
+ * 2. from the owner's cell: `DONE <phone>`, `CALL [phone]`, `AI ON/OFF [phone]`,
+ *    otherwise a reply passed on to a customer from the business number;
+ * 3. anything else from a customer: the AI assistant answers it if it's on
+ *    for this client and this customer, otherwise it's forwarded to the owner.
  */
-export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDeps): Promise<InboundSmsResult> {
+export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps): Promise<InboundSmsResult> {
   const { client, messageSid, body } = req;
   const from = normalizePhone(req.fromRaw);
 
@@ -93,6 +108,21 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDe
       );
       return { kind: "owner_command", result };
     }
+    const context = {
+      client,
+      messageSid,
+      rawBody: body,
+      smsStatusCallbackUrl: req.smsStatusCallbackUrl,
+      publicBaseUrl: req.publicBaseUrl,
+    };
+    const call = parseCallCommand(body);
+    if (call) {
+      return { kind: "owner_call", result: await handleCallCommand({ ...context, ...call }, deps) };
+    }
+    const ai = parseAiCommand(body);
+    if (ai) {
+      return { kind: "owner_ai", result: await handleAiCommand({ ...context, ...ai }, deps) };
+    }
     const result = await handleOwnerReply(
       {
         client,
@@ -104,6 +134,26 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDe
       deps,
     );
     return { kind: "owner_reply", result };
+  }
+
+  try {
+    const outcome = await answerWithAssistant(
+      { client, from, body, messageSid, smsStatusCallbackUrl: req.smsStatusCallbackUrl },
+      deps,
+    );
+    if (outcome !== "not_used") {
+      return { kind: "assistant", result: outcome };
+    }
+  } catch (error) {
+    // Never lose a customer's text: log it and forward as usual.
+    await deps.logEvent({
+      client_id: client.id,
+      type: "system.error",
+      contact_phone: from,
+      twilio_sid: messageSid,
+      body: error instanceof Error ? error.message : String(error),
+      metadata: { stage: "assistant_flow" },
+    });
   }
 
   return { kind: "message", forwarded: await forwardToOwner(req, from, deps) };
