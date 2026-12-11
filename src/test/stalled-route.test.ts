@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const handOff = vi.hoisted(() => vi.fn(async () => ({ handedOff: 2, skipped: 0, failed: 0 })));
 vi.mock("@/lib/conversations/stalled", () => ({ handOffStalledConversations: handOff }));
 vi.mock("@/lib/sms/deps", () => ({ liveMessagingDeps: {} }));
-vi.mock("@/lib/conversations/store", () => ({ findStalledConversations: vi.fn() }));
+vi.mock("@/lib/conversations/store", () => ({ findStalledConversations: vi.fn(), findPendingSummaries: vi.fn() }));
 vi.mock("@/lib/clients/repository", () => ({ getClientById: vi.fn() }));
 
 const { GET } = await import("@/app/api/cron/stalled-conversations/route");

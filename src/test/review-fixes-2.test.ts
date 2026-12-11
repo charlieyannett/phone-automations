@@ -168,18 +168,21 @@ describe("stalled-conversation job", () => {
     deps = {
       ...h.deps,
       getClient: vi.fn(async () => client),
-      findStalledConversations: vi.fn(async () => [...h.conversations.values()].filter((c) => c.mode === "ai" && c.ai_turns > 0)),
+      ...h.stalledLookups,
     };
     await send(JANE, "Need a fence quote");
     vi.mocked(h.deps.askAssistant).mockClear();
   });
 
-  it("a failed summary text undoes the handoff, so the next run tries again", async () => {
+  it("a failed summary text stays pending, so the next run re-sends it", async () => {
     vi.mocked(h.deps.sendSms).mockResolvedValueOnce({ status: "failed", sid: null, twilioStatus: null, error: "20429" });
     expect(await handOffStalledConversations(deps)).toEqual({ handedOff: 0, skipped: 0, failed: 1 });
-    expect(conversation()).toMatchObject({ mode: "ai", summary: null });
+    expect(conversation()).toMatchObject({ mode: "owner", handed_off_at: null });
+    expect(conversation()?.summary).toBeTruthy();
 
     expect(await handOffStalledConversations(deps)).toEqual({ handedOff: 1, skipped: 0, failed: 0 });
+    expect(sentTo(OWNER).at(-1)?.body).toContain("Need a fence quote");
+    expect(conversation()).toMatchObject({ mode: "owner", handed_off_at: NOW });
   });
 
   it("doesn't call Claude for a client whose assistant is off, but still tells the owner", async () => {

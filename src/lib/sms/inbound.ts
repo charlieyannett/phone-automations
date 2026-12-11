@@ -1,5 +1,6 @@
 import type { Client } from "@/lib/clients/types";
 import { classifyKeyword } from "@/lib/compliance/keywords";
+import { hasPendingSummary } from "@/lib/conversations/pending";
 import { fallbackSummary } from "@/lib/conversations/summary";
 import { formatPhoneForDisplay, normalizePhone } from "@/lib/phone";
 import { getTemplate, renderTemplate, type TemplateKey } from "@/lib/templates";
@@ -31,7 +32,7 @@ export const HELP_REPLY_COOLDOWN_HOURS = 1 / 6; // 10 minutes
 export const MAX_FORWARDED_CHARS = 1000;
 
 /** Longest "what they told the assistant" note added to a forward (a text can be at most 1,600 characters). */
-const MAX_CONTEXT_CHARS = 300;
+const MAX_CONTEXT_CHARS = 400;
 
 export type InboundSmsRequest = {
   client: Client;
@@ -282,14 +283,20 @@ async function forwardToOwner(
     await logError(error, "unanswered_texts");
   }
 
-  // The assistant was partway through (it failed, lost a race, or was
-  // switched off): the forward only carries texts since its last reply, so
-  // add what the customer told it, or the owner would have to ask again.
+  // The forward only carries texts since the assistant's last reply, so the
+  // owner also gets what the customer told the assistant when:
+  // - it was partway through (it failed, lost a race, or was switched off);
+  // - it handed off but its summary hasn't reached the owner yet.
   let summary: string | null = null;
+  let context = "";
   try {
     const conversation = await deps.getConversation(req.client.id, from);
-    if (conversation && conversation.mode === "ai" && conversation.ai_turns > 0 && !isFresh(conversation, deps)) {
+    if (hasPendingSummary(conversation)) {
+      summary = conversation.summary;
+      context = `From the assistant: ${summary}`;
+    } else if (conversation && conversation.mode === "ai" && conversation.ai_turns > 0 && !isFresh(conversation, deps)) {
       summary = fallbackSummary(await deps.conversationHistory(req.client.id, from, hoursAgo(deps, HISTORY_WINDOW_HOURS)));
+      context = `The assistant had been texting them. ${summary}`;
     }
   } catch (error) {
     await logError(error, "forward_context");
@@ -307,8 +314,8 @@ async function forwardToOwner(
   if (media > 0) {
     lines.push(media === 1 ? "[sent a photo or file]" : `[sent ${media} photos or files]`);
   }
-  if (summary) {
-    lines.push("", clip(`The assistant had been texting them. ${summary}`, MAX_CONTEXT_CHARS));
+  if (context) {
+    lines.push("", clip(context, MAX_CONTEXT_CHARS));
   }
   lines.push("", "Reply here to answer them.");
 

@@ -29,45 +29,79 @@ export function commandArgument(rest: string, options: { bareWithPunctuation?: b
 }
 
 /**
- * The digit runs in a text that could be phone numbers or parts of one:
- * 7+ digits, with spaces, dots, dashes or brackets between them.
+ * Phone numbers a text may contain, as they'd be stored: full E.164 numbers
+ * (`exact`) and 7-digit local numbers, matched against the end of a stored
+ * number (`suffixes`).
  */
-export function phoneDigitRuns(text: string): string[] {
-  const runs = text.match(/\+?\(?\d(?:[\d()-]|[.\s](?=[\d(]))*\d\)?/g) ?? [];
-  return runs.map((run) => run.replace(/\D/g, "")).filter((digits) => digits.length >= 7);
+export type PhoneCandidates = { exact: string[]; suffixes: string[] };
+
+/** What people put between digit groups: spaces, dots, brackets, slashes, any kind of dash. */
+const SEPARATOR = String.raw`[\s.()/\- ‐-―−]`;
+/** Digit groups joined by short runs of separators: one number, or several written next to each other. */
+const DIGIT_CHAIN = new RegExp(String.raw`\d+(?:${SEPARATOR}{1,3}\d+)*`, "g");
+
+/**
+ * Every phone number written in a text, in any common format (912-555-9876,
+ * (912) 555-9876, +1 912 555 9876, 912.555.9876, 912 / 555 – 9876,
+ * 555-9876), even with other numbers right next to it ("912-555-9876 9am",
+ * "Unit 5 (912) 555-9876", one number per line). A number is a run of whole
+ * digit groups ending in a 4-digit group (or one block of digits): 10 digits,
+ * 11 starting with 1, or 7 written as 3 + 4. Inside a long block of digits
+ * with no separators, every 10 digits count.
+ */
+export function phoneCandidatesIn(text: string): PhoneCandidates {
+  const exact = new Set<string>();
+  const suffixes = new Set<string>();
+  for (const chain of text.match(DIGIT_CHAIN) ?? []) {
+    const groups = chain.match(/\d+/g) ?? [];
+    for (let i = 0; i < groups.length; i += 1) {
+      let digits = "";
+      for (let j = i; j < groups.length && digits.length < 11; j += 1) {
+        digits += groups[j];
+        const whole = j === i;
+        const endsLikeANumber = whole || groups[j].length === 4 || groups[j].length === 7;
+        if (!endsLikeANumber) continue;
+        if (digits.length === 10) exact.add(`+1${digits}`);
+        if (digits.length === 11 && digits.startsWith("1")) exact.add(`+${digits}`);
+        if (digits.length === 7 && (whole || (j === i + 1 && groups[i].length === 3 && groups[j].length === 4))) {
+          suffixes.add(digits);
+        }
+      }
+      const block = groups[i];
+      if (block.length > 11 || (block.length === 11 && !block.startsWith("1"))) {
+        for (let k = 0; k + 10 <= block.length; k += 1) exact.add(`+1${block.slice(k, k + 10)}`);
+      }
+    }
+  }
+  return { exact: [...exact], suffixes: [...suffixes] };
+}
+
+/** The candidates that aren't any of these numbers (a 7-digit suffix counts as a number it ends). */
+export function otherThan(candidates: PhoneCandidates, phones: string[]): PhoneCandidates {
+  const digits = phones.map((phone) => phone.replace(/\D/g, ""));
+  return {
+    exact: candidates.exact.filter((phone) => !phones.includes(phone)),
+    suffixes: candidates.suffixes.filter((suffix) => !digits.some((d) => d.endsWith(suffix))),
+  };
+}
+
+export function hasCandidates(candidates: PhoneCandidates): boolean {
+  return candidates.exact.length > 0 || candidates.suffixes.length > 0;
 }
 
 /**
- * How a digit run can match a stored E.164 number: a full number (10 digits,
- * or 11 starting with 1; longer runs may be two numbers run together, so both
- * ends are tried), or the end of one (7-9 digits).
- */
-export function phoneCandidates(digits: string): { exact: string[]; suffix: string | null } {
-  if (digits.length === 10) return { exact: [`+1${digits}`], suffix: null };
-  if (digits.length === 11 && digits.startsWith("1")) return { exact: [`+${digits}`], suffix: null };
-  if (digits.length > 11) return { exact: [`+1${digits.slice(0, 10)}`, `+1${digits.slice(-10)}`], suffix: null };
-  return { exact: [], suffix: digits };
-}
-
-/** Is this digit run (all of it, or the end of it) the given E.164 number? */
-export function runMatchesPhone(digits: string, phone: string): boolean {
-  const { exact, suffix } = phoneCandidates(digits);
-  return exact.includes(phone) || (suffix !== null && phone.replace(/\D/g, "").endsWith(suffix));
-}
-
-/**
- * "DONE with 9125559876", "Done. 9125559876 thanks", "CALL 9125559876 now",
- * "AI OFF for 9125559876": a command word, then anything with a phone number
- * in it. Not a valid command (those were tried first), and never passed on to
- * a customer, because it would hand them another customer's number. The
- * business's own numbers (`allowed`, e.g. "Done! Call me at <owner cell>")
- * don't count.
+ * "DONE with 9125559876", "Done. 9125559876 thanks", "Done9125559876",
+ * "CALL 9125559876 now", "AI OFF for 9125559876": a command word, then
+ * anything with a phone number in it. Not a valid command (those were tried
+ * first), and never passed on to a customer, because it would hand them
+ * another customer's number. The business's own numbers (`allowed`, e.g.
+ * "Done! Call me at <owner cell>") don't count.
  */
 export function malformedCommand(body: string, allowed: string[] = []): string | null {
-  const match = /^\s*(done|call|ai\s+(?:on|off))\b([\s\S]*)$/i.exec(body);
+  const match = /^\s*(done|call|ai\s*(?:on|off))(?![a-z])([\s\S]*)$/i.exec(body);
   if (!match) return null;
-  const numbers = phoneDigitRuns(match[2]).filter((digits) => !allowed.some((phone) => runMatchesPhone(digits, phone)));
-  return numbers.length > 0 ? match[1].toUpperCase().replace(/\s+/g, " ") : null;
+  const numbers = otherThan(phoneCandidatesIn(match[2]), allowed);
+  return hasCandidates(numbers) ? match[1].toUpperCase().replace(/\s+/g, " ").replace(/^AI(ON|OFF)$/, "AI $1") : null;
 }
 
 /**

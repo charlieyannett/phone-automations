@@ -1,11 +1,12 @@
 import { vi } from "vitest";
 
 import type { AssistantDecision, TranscriptLine } from "@/lib/ai/assistant";
+import { hasPendingSummary } from "@/lib/conversations/pending";
 import { collectUnanswered, takesOverAnswering } from "@/lib/conversations/store";
 import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "@/lib/conversations/types";
 import type { NewEvent } from "@/lib/events/types";
 import type { InboundDeps } from "@/lib/sms/assistant-flow";
-import { phoneCandidates } from "@/lib/sms/owner-text-guards";
+import type { PhoneCandidates } from "@/lib/sms/owner-text-guards";
 import type { SendSmsInput } from "@/lib/twilio/send-sms";
 
 export const NOW = new Date("2026-12-05T15:00:00Z");
@@ -95,6 +96,7 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
     }),
     newerInboundExists: vi.fn(async (clientId: string, phone: string, messageSid: string) => {
       const own = events.findIndex((e) => e.type === "sms.inbound" && e.twilio_sid === messageSid);
+      const compliance = new Set(events.filter((e) => e.type.startsWith("optout.")).map((e) => e.twilio_sid));
       return (
         own >= 0 &&
         events
@@ -104,7 +106,9 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
               e.type === "sms.inbound" &&
               e.client_id === clientId &&
               e.contact_phone === phone &&
-              takesOverAnswering(e.body, e.metadata),
+              e.twilio_sid !== messageSid &&
+              takesOverAnswering(e.body, e.metadata) &&
+              !compliance.has(e.twilio_sid),
           )
       );
     }),
@@ -118,13 +122,10 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
         currentSid,
       ),
     ),
-    matchingContacts: vi.fn(async (clientId: string, digitRuns: string[]) => {
+    matchingContacts: vi.fn(async (clientId: string, candidates: PhoneCandidates) => {
       const known = new Set(events.filter((e) => e.client_id === clientId && e.contact_phone).map((e) => e.contact_phone as string));
-      return [...known].filter((phone) =>
-        digitRuns.some((digits) => {
-          const { exact, suffix } = phoneCandidates(digits);
-          return exact.includes(phone) || (suffix !== null && phone.endsWith(suffix));
-        }),
+      return [...known].filter(
+        (phone) => candidates.exact.includes(phone) || candidates.suffixes.some((suffix) => phone.endsWith(suffix)),
       );
     }),
     recentOwnerTexts: vi.fn(async (clientId: string, ownerPhone: string) =>
@@ -136,7 +137,9 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
       events
         .filter((event) => event.client_id === clientId && event.contact_phone === phone)
         .flatMap((event): TranscriptLine[] => {
-          if (event.type === "sms.inbound" && event.body) return [{ from: "customer", text: event.body }];
+          if (event.type === "sms.inbound" && event.body) {
+            return [{ from: "customer", text: event.body, ...(event.twilio_sid ? { sid: event.twilio_sid } : {}) }];
+          }
           const purpose = String(event.metadata?.purpose ?? "");
           if (event.type === "sms.outbound" && event.body && event.status !== "failed" && BUSINESS_PURPOSES.has(purpose)) {
             return [{ from: "business", text: event.body }];
@@ -156,5 +159,10 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
   };
 
   const ofType = (type: NewEvent["type"]) => events.filter((event) => event.type === type);
-  return { deps, events, sent, optOuts, ofType, conversations, calls, aiEnabled: () => aiEnabled };
+  /** For the stalled-conversation job (the in-memory store ignores the time cutoffs). */
+  const stalledLookups = {
+    findStalledConversations: vi.fn(async () => [...conversations.values()].filter((c) => c.mode === "ai" && c.ai_turns > 0)),
+    findPendingSummaries: vi.fn(async () => [...conversations.values()].filter(hasPendingSummary)),
+  };
+  return { deps, events, sent, optOuts, ofType, conversations, calls, stalledLookups, aiEnabled: () => aiEnabled };
 }

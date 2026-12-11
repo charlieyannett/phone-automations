@@ -1,5 +1,5 @@
 import { getClientById } from "@/lib/clients/repository";
-import { findStalledConversations } from "@/lib/conversations/store";
+import { findPendingSummaries, findStalledConversations } from "@/lib/conversations/store";
 import { handOffStalledConversations } from "@/lib/conversations/stalled";
 import { liveMessagingDeps } from "@/lib/sms/deps";
 import { getPublicBaseUrl } from "@/lib/twilio/webhook";
@@ -10,7 +10,8 @@ export const maxDuration = 300;
 
 /**
  * Vercel schedule "stalled-conversations" (vercel.json): every 10 minutes,
- * hand conversations the customer stopped replying to over to the owner.
+ * re-send summaries that never reached the owner, and hand conversations
+ * the customer stopped replying to over to the owner.
  * Public route, so it only runs with Vercel's CRON_SECRET.
  */
 export async function GET(request: Request) {
@@ -20,7 +21,7 @@ export async function GET(request: Request) {
   }
 
   const result = await handOffStalledConversations(
-    { ...liveMessagingDeps, findStalledConversations, getClient: getClientById },
+    { ...liveMessagingDeps, findStalledConversations, findPendingSummaries, getClient: getClientById },
     { smsStatusCallbackUrl: `${getPublicBaseUrl(request)}/api/twilio/sms/status` },
   );
   return Response.json(result);

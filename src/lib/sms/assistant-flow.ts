@@ -1,5 +1,6 @@
-import { MAX_AI_TURNS, type AssistantDecision } from "@/lib/ai/assistant";
+import { forAssistant, MAX_AI_TURNS, type AssistantDecision } from "@/lib/ai/assistant";
 import type { Client } from "@/lib/clients/types";
+import { markSummaryDelivered } from "@/lib/conversations/pending";
 import { summarizeForOwner } from "@/lib/conversations/summary";
 import type { Conversation, ConversationDeps } from "@/lib/conversations/types";
 import { formatPhoneForDisplay } from "@/lib/phone";
@@ -83,7 +84,7 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
 
   let decision: AssistantDecision;
   try {
-    decision = await deps.askAssistant({ client, transcript, aiTurns });
+    decision = await deps.askAssistant({ client, transcript: forAssistant(transcript), aiTurns });
   } catch (error) {
     await deps.logEvent({
       client_id: client.id,
@@ -93,7 +94,7 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
       body: error instanceof Error ? error.message : String(error),
       metadata: { stage: "assistant" },
     });
-    return "not_used";
+    return supersededOr("not_used", req, deps);
   }
 
   // Claude takes a few seconds: check nothing changed meanwhile.
@@ -117,18 +118,24 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
 
   // Claim the turn before sending: fails if anything changed the conversation
   // since it was read. Then the owner gets the text instead of a stale reply.
+  // A handoff is stored with its summary pending until the owner has it.
   const claimed = await deps.claimConversation(
     {
       client_id: client.id,
       phone: from,
       mode: handoff ? "owner" : "ai",
       ai_turns: turn,
-      ...(handoff ? { summary, handed_off_at: deps.now() } : fresh ? { summary: null, handed_off_at: null } : {}),
+      ...(handoff
+        ? { summary: decision.urgent ? `URGENT: ${summary}` : summary, handed_off_at: null }
+        : fresh
+          ? { summary: null, handed_off_at: null }
+          : {}),
     },
     existing?.updated_at_raw ?? null,
   );
   if (!claimed) {
-    return "not_used";
+    // e.g. a newer text's turn claimed first: it covers this one.
+    return supersededOr("not_used", req, deps);
   }
 
   const sent = await sendAndLog(deps, {
@@ -149,10 +156,12 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
   await notifySafely(req, deps, async () => {
     if (handoff) {
       // Sent even if the closing text to the customer failed: the owner must get the details.
-      await sendSummary(req, deps, {
+      const delivered = await sendSummary(req, deps, {
         body: `${decision.urgent ? "🚨 URGENT " : "🔥 "}${decision.label}: ${shown}\n${summary}\n\nReply here to text them, or CALL to ring them now.`,
         metadata: { label: decision.label, urgent: decision.urgent, ai_turns: turn },
       });
+      // Otherwise it stays pending: the next forward carries it, and the stalled job re-sends it.
+      if (delivered) await markSummaryDelivered(deps, client.id, from);
     } else if (aiTurns === 0) {
       await notifyOwner(deps, {
         client,
@@ -173,11 +182,11 @@ async function handOffForPhoto(req: AssistantRequest, existing: Conversation, de
   const { summary, label } = await summarizeForOwner({ client, phone: from, transcript, useClaude: true }, deps);
 
   const claimed = await deps.claimConversation(
-    { client_id: client.id, phone: from, mode: "owner", ai_turns: existing.ai_turns, summary, handed_off_at: deps.now() },
+    { client_id: client.id, phone: from, mode: "owner", ai_turns: existing.ai_turns, summary, handed_off_at: null },
     existing.updated_at_raw,
   );
   if (!claimed) {
-    return "not_used";
+    return supersededOr("not_used", req, deps);
   }
 
   const media = req.mediaCount ?? 0;
@@ -189,9 +198,25 @@ async function handOffForPhoto(req: AssistantRequest, existing: Conversation, de
       body: `📷 ${label}: ${formatPhoneForDisplay(from)} sent ${photos}${caption}\n${summary}\n\nReply here to text them, or CALL to ring them now.`,
       metadata: { label, photo: true, ai_turns: existing.ai_turns },
     });
+    if (delivered) await markSummaryDelivered(deps, client.id, from);
   });
-  // If the owner couldn't be told, forward the text the usual way as well.
+  // If the owner couldn't be told, forward the text the usual way: the
+  // forward carries the pending summary.
   return delivered ? "handed_off" : "not_used";
+}
+
+/**
+ * This text can't be answered here. If the customer has texted again since,
+ * that newer text's turn covers this one (the assistant reads both, a
+ * summary includes both, a forward carries this one), so don't forward it
+ * on its own as well.
+ */
+async function supersededOr(
+  fallback: AssistantOutcome,
+  req: AssistantRequest,
+  deps: InboundDeps,
+): Promise<AssistantOutcome> {
+  return (await deps.newerInboundExists(req.client.id, req.from, req.messageSid)) ? "superseded" : fallback;
 }
 
 /**

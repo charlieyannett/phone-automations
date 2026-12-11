@@ -11,7 +11,14 @@ export const MAX_AI_TURNS = 6;
 export type TranscriptLine = {
   from: "customer" | "business";
   text: string;
+  /** For a customer's text message: its MessageSid (not shown to Claude). */
+  sid?: string;
 };
+
+/** Just what Claude reads: who said what. */
+export function forAssistant(transcript: TranscriptLine[]): TranscriptLine[] {
+  return transcript.map(({ from, text }) => ({ from, text }));
+}
 
 /** What the assistant decided to do with the customer's latest text. */
 export type AssistantDecision = {

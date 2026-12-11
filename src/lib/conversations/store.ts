@@ -1,11 +1,14 @@
 import type { TranscriptLine } from "@/lib/ai/assistant";
 import { isComplianceKeyword } from "@/lib/compliance/keywords";
-import { phoneCandidates } from "@/lib/sms/owner-text-guards";
+import type { PhoneCandidates } from "@/lib/sms/owner-text-guards";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "./types";
 
 const UNIQUE_VIOLATION = "23505";
+
+/** Logged (with the text's MessageSid) when a text was handled as STOP, START (including YES) or HELP. */
+const COMPLIANCE_EVENTS = ["optout.stop", "optout.start", "optout.help"];
 const COLUMNS = "client_id, phone, mode, ai_turns, summary, handed_off_at, updated_at";
 
 function toConversation(row: Record<string, unknown>): Conversation {
@@ -84,7 +87,7 @@ export async function conversationHistory(clientId: string, phone: string, since
   const supabase = createSupabaseAdminClient();
   const { data, error } = await supabase
     .from("events")
-    .select("type, status, body, metadata, created_at")
+    .select("type, status, body, metadata, twilio_sid, created_at")
     .eq("client_id", clientId)
     .eq("contact_phone", phone)
     .in("type", ["sms.inbound", "sms.outbound", "lead.received"])
@@ -104,7 +107,7 @@ export async function conversationHistory(clientId: string, phone: string, since
       const media = Number(metadata.media_count ?? 0);
       const note = media > 0 ? `[sent ${media === 1 ? "a photo" : `${media} photos`}]` : "";
       const text = [body, note].filter(Boolean).join(" ");
-      if (text) lines.push({ from: "customer", text });
+      if (text) lines.push({ from: "customer", text, ...(typeof row.twilio_sid === "string" ? { sid: row.twilio_sid } : {}) });
       continue;
     }
     if (!body) continue;
@@ -138,7 +141,7 @@ export async function newerInboundExists(clientId: string, phone: string, messag
 
   const { data, error } = await supabase
     .from("events")
-    .select("body, metadata")
+    .select("body, metadata, twilio_sid")
     .eq("client_id", clientId)
     .eq("type", "sms.inbound")
     .eq("contact_phone", phone)
@@ -148,7 +151,25 @@ export async function newerInboundExists(clientId: string, phone: string, messag
   if (error) {
     throw new Error(`Inbound lookup failed: ${error.message}`);
   }
-  return (data ?? []).some((row) => takesOverAnswering(row.body as string | null, row.metadata as Record<string, unknown> | null));
+  const newer = (data ?? []).filter((row) =>
+    takesOverAnswering(row.body as string | null, row.metadata as Record<string, unknown> | null),
+  );
+  if (newer.length === 0) return false;
+
+  // A "YES" that re-subscribed an opted-out customer was handled as START, not answered or forwarded.
+  const sids = newer.map((row) => row.twilio_sid).filter((sid): sid is string => typeof sid === "string");
+  if (sids.length < newer.length) return true;
+  const { data: handled, error: handledError } = await supabase
+    .from("events")
+    .select("twilio_sid")
+    .eq("client_id", clientId)
+    .in("type", COMPLIANCE_EVENTS)
+    .in("twilio_sid", sids);
+  if (handledError) {
+    throw new Error(`Inbound lookup failed: ${handledError.message}`);
+  }
+  const compliance = new Set((handled ?? []).map((row) => row.twilio_sid as string));
+  return sids.some((sid) => !compliance.has(sid));
 }
 
 /**
@@ -166,8 +187,6 @@ export function takesOverAnswering(body: string | null | undefined, metadata: Re
 /** How far back a forward looks for the customer's earlier, unseen texts. */
 const UNANSWERED_WINDOW_HOURS = 24;
 
-/** Logged (with the text's MessageSid) when a text was handled as STOP, START (including YES) or HELP. */
-const COMPLIANCE_EVENTS = ["optout.stop", "optout.start", "optout.help"];
 
 /**
  * The customer's texts, older than `currentSid`, that neither the assistant
@@ -257,23 +276,36 @@ export function collectUnanswered(rowsNewestFirst: EventRow[], phone: string, cu
 }
 
 /**
- * Which of these digit runs from an owner's text are numbers (or the end of
- * numbers) of people this business has dealt with: callers, texters, leads.
+ * Which of these phone numbers (or numbers ending in these 7 digits) belong
+ * to people this business has dealt with: callers, texters, leads.
  */
-export async function matchingContacts(clientId: string, digitRuns: string[]): Promise<string[]> {
+export async function matchingContacts(clientId: string, candidates: PhoneCandidates): Promise<string[]> {
   const supabase = createSupabaseAdminClient();
   const found = new Set<string>();
-  for (const digits of [...new Set(digitRuns)].slice(0, 5)) {
-    const { exact, suffix } = phoneCandidates(digits);
-    let query = supabase.from("events").select("contact_phone").eq("client_id", clientId);
-    query = suffix ? query.like("contact_phone", `%${suffix}`) : query.in("contact_phone", exact);
-    const { data, error } = await query.limit(5);
-    if (error) {
-      throw new Error(`Contact lookup failed: ${error.message}`);
-    }
-    for (const row of data ?? []) {
+  const collect = (rows: { contact_phone: unknown }[] | null) => {
+    for (const row of rows ?? []) {
       if (typeof row.contact_phone === "string") found.add(row.contact_phone);
     }
+  };
+  if (candidates.exact.length > 0) {
+    const { data, error } = await supabase
+      .from("events")
+      .select("contact_phone")
+      .eq("client_id", clientId)
+      .in("contact_phone", candidates.exact.slice(0, 40))
+      .limit(20);
+    if (error) throw new Error(`Contact lookup failed: ${error.message}`);
+    collect(data);
+  }
+  for (const suffix of candidates.suffixes.slice(0, 5)) {
+    const { data, error } = await supabase
+      .from("events")
+      .select("contact_phone")
+      .eq("client_id", clientId)
+      .like("contact_phone", `%${suffix}`)
+      .limit(5);
+    if (error) throw new Error(`Contact lookup failed: ${error.message}`);
+    collect(data);
   }
   return [...found];
 }
@@ -294,6 +326,28 @@ export async function recentOwnerTexts(clientId: string, ownerPhone: string, sin
     throw new Error(`Owner texts lookup failed: ${error.message}`);
   }
   return (data ?? []).map((row) => (row.body as string | null) ?? "").filter(Boolean);
+}
+
+/**
+ * Conversations handed to the owner whose summary hasn't reached them yet
+ * (mode owner, a summary, no handed_off_at), untouched since `before`.
+ */
+export async function findPendingSummaries(before: Date, limit: number): Promise<Conversation[]> {
+  const supabase = createSupabaseAdminClient();
+  const { data, error } = await supabase
+    .from("conversations")
+    .select(COLUMNS)
+    .eq("mode", "owner")
+    .not("summary", "is", null)
+    .is("handed_off_at", null)
+    .lt("updated_at", before.toISOString())
+    .order("updated_at", { ascending: true })
+    .limit(limit);
+
+  if (error) {
+    throw new Error(`Pending summary lookup failed: ${error.message}`);
+  }
+  return (data ?? []).map(toConversation);
 }
 
 /** Assistant conversations with no activity since `before`: the customer stopped replying before handoff. */

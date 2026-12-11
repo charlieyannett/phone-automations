@@ -1,4 +1,4 @@
-import { MAX_AI_TURNS, type AskAssistant, type TranscriptLine } from "@/lib/ai/assistant";
+import { forAssistant, MAX_AI_TURNS, type AskAssistant, type TranscriptLine } from "@/lib/ai/assistant";
 import type { Client } from "@/lib/clients/types";
 import type { NewEvent } from "@/lib/events/types";
 
@@ -27,7 +27,7 @@ export async function summarizeForOwner(
   try {
     const decision = await deps.askAssistant({
       client: input.client,
-      transcript: input.transcript,
+      transcript: forAssistant(input.transcript),
       aiTurns: MAX_AI_TURNS - 1,
     });
     return { summary: decision.summary || fallback.summary, label: decision.label || fallback.label };

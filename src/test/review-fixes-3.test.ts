@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { handOffStalledConversations, type StalledDeps } from "@/lib/conversations/stalled";
+import { collectUnanswered } from "@/lib/conversations/store";
 import { handleInboundSms, type InboundSmsRequest } from "@/lib/sms/inbound";
 
 import { makeClient } from "./fixtures";
@@ -161,7 +162,22 @@ describe("no customer text is lost or forwarded out of order", () => {
     expect(sentTo(JANE).at(-1)?.body).toBe(ASK_REPLY.message);
   });
 
-  it("a text forwarded late doesn't include a newer one, and the newer one isn't repeated", async () => {
+  it("a forward never includes texts newer than the one it's for, and the next forward doesn't repeat it", () => {
+    const rows = [
+      { type: "sms.inbound", contact_phone: JANE, twilio_sid: "SMB", body: "BBB second" },
+      { type: "sms.inbound", contact_phone: JANE, twilio_sid: "SMA", body: "AAA first" },
+      { type: "sms.outbound", contact_phone: JANE, metadata: { purpose: "ai_reply", in_reply_to: "SM0" } },
+      { type: "sms.inbound", contact_phone: JANE, twilio_sid: "SM0", body: "Hi" },
+    ];
+    expect(collectUnanswered(rows, JANE, "SMA")).toEqual([]);
+    const afterForwardA = [
+      { type: "sms.outbound", contact_phone: OWNER, metadata: { purpose: "customer_forward", customer_phone: JANE, in_reply_to: "SMA" } },
+      ...rows,
+    ];
+    expect(collectUnanswered(afterForwardA, JANE, "SMB")).toEqual([]);
+  });
+
+  it("two texts during a Claude outage reach the owner once, in order", async () => {
     vi.mocked(h.deps.askAssistant)
       .mockImplementationOnce(async () => {
         // The second text arrives while the first is still with Claude.
@@ -170,12 +186,9 @@ describe("no customer text is lost or forwarded out of order", () => {
       })
       .mockRejectedValueOnce(new Error("timeout"));
 
-    await send(JANE, "AAA first");
+    expect(await send(JANE, "AAA first")).toEqual({ kind: "assistant", result: "superseded" });
     await send(JANE, "BBB second", { messageSid: "SMB" });
-    expect(ownerForwards().map((t) => t.body.split("\n\n")[0])).toEqual([
-      "Text from (912) 555-1234:\nAAA first",
-      "Text from (912) 555-1234:\nBBB second",
-    ]);
+    expect(ownerForwards().map((t) => t.body.split("\n\n")[0])).toEqual(["Text from (912) 555-1234:\nAAA first\nBBB second"]);
   });
 
   it("a long earlier text can't push the newest one out of the forward", async () => {
@@ -273,7 +286,7 @@ describe("the owner gets the conversation when the assistant drops out partway",
     const deps: StalledDeps = {
       ...h.deps,
       getClient: vi.fn(async () => makeClient({ ai_enabled: false })),
-      findStalledConversations: vi.fn(async () => [...h.conversations.values()].filter((c) => c.mode === "ai" && c.ai_turns > 0)),
+      ...h.stalledLookups,
     };
     expect(await handOffStalledConversations(deps)).toEqual({ handedOff: 1, skipped: 0, failed: 0 });
     expect(sentTo(OWNER).at(-1)?.body).toContain("Tomorrow morning works");
@@ -332,26 +345,34 @@ describe("stalled-conversation job", () => {
     deps = {
       ...h.deps,
       getClient: vi.fn(async () => client),
-      findStalledConversations: vi.fn(async () => [...h.conversations.values()].filter((c) => c.mode === "ai" && c.ai_turns > 0)),
+      ...h.stalledLookups,
     };
     await send(JANE, "Need a fence quote");
   });
 
-  it("an error after the handoff (owner opt-out lookup times out) undoes it, so the next run retries", async () => {
+  it("an error after the handoff (owner opt-out lookup times out) leaves the summary pending, and the next run sends it", async () => {
     vi.mocked(h.deps.isOptedOut).mockRejectedValueOnce(new Error("Supabase timeout"));
     expect(await handOffStalledConversations(deps)).toEqual({ handedOff: 0, skipped: 0, failed: 1 });
-    expect(conversation()).toMatchObject({ mode: "ai", summary: null });
+    expect(conversation()).toMatchObject({ mode: "owner", handed_off_at: null });
     expect(await handOffStalledConversations(deps)).toEqual({ handedOff: 1, skipped: 0, failed: 0 });
+    expect(sentTo(OWNER).at(-1)?.body).toContain("Need a fence quote");
   });
 
-  it("the undo doesn't overwrite a change made meanwhile", async () => {
+  it("a customer text while the summary is failing carries the summary to the owner", async () => {
+    await send(JANE, "45 Oak St, gate code 4455");
+    let forwarded = "";
     vi.mocked(h.deps.sendSms).mockImplementationOnce(async () => {
-      // The customer texts and the owner gets it while the summary is failing.
-      await h.deps.saveConversation({ client_id: client.id, phone: JANE, mode: "owner", ai_turns: 1 });
+      // The customer texts while the summary send is failing.
+      await send(JANE, "Hello?");
+      forwarded = sentTo(OWNER).at(-1)?.body ?? "";
       return { status: "failed", sid: null, twilioStatus: null, error: "20429" };
     });
     expect(await handOffStalledConversations(deps)).toEqual({ handedOff: 0, skipped: 0, failed: 1 });
-    expect(conversation()).toMatchObject({ mode: "owner" });
+    expect(forwarded).toContain("Hello?");
+    expect(forwarded).toContain("gate code 4455");
+    expect(conversation()).toMatchObject({ mode: "owner", handed_off_at: NOW });
+    // Delivered with the forward, so nothing left to re-send.
+    expect(await handOffStalledConversations(deps)).toEqual({ handedOff: 0, skipped: 0, failed: 0 });
   });
 
   it("stops taking new conversations when it runs out of time", async () => {

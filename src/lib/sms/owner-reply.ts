@@ -3,7 +3,7 @@ import type { ConversationDeps } from "@/lib/conversations/types";
 import { formatPhoneForDisplay, isTextablePhone, normalizePhone } from "@/lib/phone";
 
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
-import { phoneDigitRuns, quotesOurMessage, quotesRecentOwnerText, runMatchesPhone } from "./owner-text-guards";
+import { hasCandidates, otherThan, phoneCandidatesIn, quotesOurMessage, quotesRecentOwnerText } from "./owner-text-guards";
 
 /** A plain reply goes to the most recent conversation in this window. */
 export const REPLY_WINDOW_HOURS = 72;
@@ -224,9 +224,9 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: OwnerDeps):
  */
 async function otherCustomerNumber(client: Client, to: string, message: string, deps: OwnerDeps): Promise<string | null> {
   const own = [to, normalizePhone(client.owner_cell), normalizePhone(client.twilio_number)].filter((p): p is string => Boolean(p));
-  const runs = phoneDigitRuns(message).filter((digits) => !own.some((phone) => runMatchesPhone(digits, phone)));
-  if (runs.length === 0) return null;
-  const matches = await deps.matchingContacts(client.id, runs);
+  const candidates = otherThan(phoneCandidatesIn(message), own);
+  if (!hasCandidates(candidates)) return null;
+  const matches = await deps.matchingContacts(client.id, candidates);
   return matches.find((phone) => !own.includes(phone)) ?? null;
 }
 

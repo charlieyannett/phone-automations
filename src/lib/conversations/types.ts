@@ -1,4 +1,5 @@
 import type { AskAssistant, TranscriptLine } from "@/lib/ai/assistant";
+import type { PhoneCandidates } from "@/lib/sms/owner-text-guards";
 
 /**
  * Who is handling a customer right now:
@@ -63,8 +64,8 @@ export type ConversationDeps = {
   newerInboundExists(clientId: string, phone: string, messageSid: string): Promise<boolean>;
   /** The customer's texts before `currentSid` that the assistant didn't answer and the owner didn't see, oldest first. */
   unansweredTexts(clientId: string, phone: string, currentSid: string): Promise<string[]>;
-  /** Numbers of people this business has dealt with that these digit runs (full numbers or their last 7-9 digits) match. */
-  matchingContacts(clientId: string, digitRuns: string[]): Promise<string[]>;
+  /** Numbers of people this business has dealt with that match these candidates (full numbers, or ending in a 7-digit suffix). */
+  matchingContacts(clientId: string, candidates: PhoneCandidates): Promise<string[]>;
   /** Bodies of texts recently sent to the owner (to spot reactions to them and copies of them). */
   recentOwnerTexts(clientId: string, ownerPhone: string, since: Date): Promise<string[]>;
   askAssistant: AskAssistant;

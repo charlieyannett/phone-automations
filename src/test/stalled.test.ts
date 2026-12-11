@@ -19,9 +19,7 @@ describe("conversations the customer stopped replying to", () => {
     deps = {
       ...h.deps,
       getClient: vi.fn(async (id: string) => (id === client.id ? client : null)),
-      findStalledConversations: vi.fn(async () =>
-        [...h.conversations.values()].filter((c) => c.mode === "ai" && c.ai_turns > 0),
-      ),
+      ...h.stalledLookups,
     };
     // Jane starts a conversation, gives details, then goes quiet.
     await handleInboundSms({ client, messageSid: "SM1", fromRaw: JANE, body: "Need a quote for a fence" }, h.deps);
