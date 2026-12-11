@@ -24,7 +24,8 @@ export type SmsPurpose =
   | "stop_confirmation"
   | "start_confirmation"
   | "owner_notice"
-  | "customer_forward";
+  | "customer_forward"
+  | "owner_reply";
 
 export type NewEvent = {
   client_id: string;
@@ -34,4 +35,16 @@ export type NewEvent = {
   status?: string | null;
   body?: string | null;
   metadata?: Record<string, unknown>;
+};
+
+/**
+ * One step in a texting conversation between the owner and a customer, as
+ * seen from the business number: a customer text forwarded to the owner
+ * ("customer"), or the owner's reply passed on to the customer ("owner").
+ */
+export type ThreadActivity = {
+  /** The customer's number. */
+  phone: string;
+  at: Date;
+  kind: "customer" | "owner";
 };

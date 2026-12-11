@@ -1,5 +1,5 @@
 import type { Client } from "@/lib/clients/types";
-import type { NewEvent, SmsPurpose } from "@/lib/events/types";
+import type { NewEvent, SmsPurpose, ThreadActivity } from "@/lib/events/types";
 import { normalizePhone } from "@/lib/phone";
 import type { SendSmsInput, SendSmsResult } from "@/lib/twilio/send-sms";
 
@@ -9,6 +9,8 @@ export type MessagingDeps = {
   addOptOut(clientId: string, phone: string, keyword: string): Promise<void>;
   removeOptOut(clientId: string, phone: string): Promise<boolean>;
   wasTextedSince(clientId: string, phone: string, purpose: SmsPurpose, since: Date): Promise<boolean>;
+  /** Forwards and owner replies since `since`, newest first. */
+  recentThreads(clientId: string, since: Date): Promise<ThreadActivity[]>;
   sendSms(input: SendSmsInput): Promise<SendSmsResult>;
   logEvent(event: NewEvent): Promise<void>;
   now(): Date;

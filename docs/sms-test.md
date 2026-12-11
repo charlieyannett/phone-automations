@@ -34,7 +34,9 @@ where contact_phone = '+1CUSTOMERPHONE'
 | 6 | Customer texts `START` | "you're subscribed to texts again. Msg frequency varies…" | `optout.start`, `opt_outs` row gone |
 | 7 | **From the owner's cell**, text `DONE` + the customer number | The review request with the review link | `sms.inbound`, `command.received` (`status` = `sent`), `sms.outbound` (`review_request`), then `sms.outbound` (`owner_notice`) to the owner |
 | 8 | Owner texts `DONE 123` | Nothing | `command.received` (`status` = `invalid_number`), and an `owner_notice` explaining the format |
-| 9 | Customer texts "Can you come Tuesday?" | Nothing. The **owner** gets "Text from (…): Can you come Tuesday? …" | `sms.inbound`, `sms.outbound` (`customer_forward`) to the owner |
+| 9 | Customer texts "Can you come Tuesday?" | Nothing. The **owner** gets "Text from (…): Can you come Tuesday? … Reply here to answer them." | `sms.inbound`, `sms.outbound` (`customer_forward`) to the owner |
+| 10 | **Owner** replies "Yes, 10am works" to the business number | "Yes, 10am works", **from the business number** | `sms.inbound` (from the owner), `sms.outbound` (`owner_reply`, `routed_by` = `latest`) to the customer |
+| 11 | Owner texts `<another number> Hi, it's us` | That other number gets "Hi, it's us" | `sms.outbound` (`owner_reply`, `routed_by` = `number`) |
 
 Post a lead (replace the id with the test client's id):
 

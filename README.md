@@ -64,7 +64,13 @@ Everything texted to a client's number is logged as `sms.inbound`, then handled 
    - there's no review link;
    - the customer opted out;
    - the customer already got a request in the last 30 days.
-3. **Anything else from a customer is forwarded to the owner's cell** from the business number. The forward reads `Text from (912) 555-1234:`, then the message (up to 1,000 characters; photos are noted), then "Reply to them directly, not to this number." Replies to the missed-call and lead texts reach a person this way. Forwards still go out when the client is inactive, because it's the owner's own line. Texts the owner sends to the business number that aren't `DONE` are only logged.
+3. **Anything else from a customer is forwarded to the owner's cell** from the business number. The forward reads `Text from (912) 555-1234:`, then the message (up to 1,000 characters; photos are noted), then "Reply here to answer them." Replies to the missed-call and lead texts reach a person this way. Forwards still go out when the client is inactive, because it's the owner's own line.
+4. **Anything else from the owner's cell is passed on to a customer** from the business number, so customers only ever see one number and the owner's cell stays private (`purpose` = `owner_reply`):
+   - **Starts with a phone number** (`9125551234 On my way`, `(912) 555-1234: On my way`): sent to that number, without the number.
+   - **A plain reply** goes to whoever the owner was last texting with in the last 72 hours: the latest forwarded customer, or the customer the owner last replied to.
+   - **Two customers close together:** if another customer texted within 30 minutes of the latest one and the owner hasn't picked either, nothing is sent and the owner is asked to start with the number.
+   - The owner gets a text back only when something wasn't sent: no recent customer, a number it can't read, the customer opted out, too long (1,000 characters), or a send failure. Photos aren't passed on yet (the words are, and the owner is told).
+   - "Done, see you Tuesday" is a reply. Only `DONE` followed by a number (or bare `DONE`) is the review command.
 
 ## Local setup
 

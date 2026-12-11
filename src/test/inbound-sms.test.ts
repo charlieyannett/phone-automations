@@ -149,7 +149,7 @@ describe("parseOwnerCommand", () => {
     expect(parseOwnerCommand(body)).toEqual({ name: "DONE", argument });
   });
 
-  it.each(["Doneski", "All done 9125551234", "hello", ""])("%j is not a command", (body) => {
+  it.each(["Doneski", "All done 9125551234", "hello", "", "Done, see you Tuesday", "done!"])("%j is not a command", (body) => {
     expect(parseOwnerCommand(body)).toBeNull();
   });
 });
@@ -251,9 +251,11 @@ describe("handleInboundSms: owner DONE <phone>", () => {
     expect(vi.mocked(h.deps.sendSms).mock.calls[1][0].body).toContain("Couldn't send the review request");
   });
 
-  it("an ordinary text from the owner is only logged, never forwarded to themselves", async () => {
-    expect(await handleInboundSms(fromOwner("thanks"), h.deps)).toEqual({ kind: "message", forwarded: false });
-    expect(h.sent).toHaveLength(0);
+  it("an ordinary text from the owner is a reply, never forwarded to themselves", async () => {
+    const result = await handleInboundSms(fromOwner("thanks"), h.deps);
+    expect(result).toEqual({ kind: "owner_reply", result: "no_recent_customer" });
+    expect(h.sent.map((text) => text.to)).toEqual([OWNER]);
+    expect(h.sent[0].body).not.toContain("Text from");
   });
 });
 
@@ -272,7 +274,7 @@ describe("handleInboundSms: customer messages are forwarded to the owner", () =>
       {
         to: OWNER,
         from: client.twilio_number,
-        body: "Text from (912) 555-1234:\nCan you come Tuesday?\n\nReply to them directly, not to this number.",
+        body: "Text from (912) 555-1234:\nCan you come Tuesday?\n\nReply here to answer them.",
         statusCallback: "https://app.example.com/api/twilio/sms/status",
       },
     ]);
@@ -286,7 +288,7 @@ describe("handleInboundSms: customer messages are forwarded to the owner", () =>
     await handleInboundSms(inbound("", { mediaCount: 1 }), h.deps);
     await handleInboundSms(inbound("Here's the leak", { mediaCount: 3 }), h.deps);
 
-    expect(h.sent[0].body).toBe("Text from (912) 555-1234:\n[sent a photo or file]\n\nReply to them directly, not to this number.");
+    expect(h.sent[0].body).toBe("Text from (912) 555-1234:\n[sent a photo or file]\n\nReply here to answer them.");
     expect(h.sent[1].body).toContain("Here's the leak\n[sent 3 photos or files]");
     expect(h.ofType("sms.inbound")[0].metadata).toMatchObject({ media_count: 1 });
   });

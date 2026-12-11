@@ -9,10 +9,17 @@ export const REVIEW_REQUEST_COOLDOWN_HOURS = 30 * 24;
 
 export type OwnerCommand = { name: "DONE"; argument: string };
 
-/** `DONE 912-555-1234` (any case, optional colon or dash). Anything else is not a command. */
+/**
+ * `DONE 912-555-1234` (any case, optional colon or dash), or a bare `DONE`.
+ * "Done, see you Tuesday" is not a command: it's a reply to a customer.
+ */
 export function parseOwnerCommand(body: string | null | undefined): OwnerCommand | null {
   const match = /^\s*done\b[\s:,-]*([\s\S]*)$/i.exec(body ?? "");
-  return match ? { name: "DONE", argument: match[1].trim() } : null;
+  if (!match) {
+    return null;
+  }
+  const argument = match[1].trim();
+  return argument === "" || /^[+(\d]/.test(argument) ? { name: "DONE", argument } : null;
 }
 
 export type DoneResult =

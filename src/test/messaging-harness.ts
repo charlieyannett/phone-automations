@@ -19,6 +19,26 @@ export function makeMessagingDeps(overrides: Partial<MessagingDeps> = {}) {
     }),
     removeOptOut: vi.fn(async (clientId: string, phone: string) => optOuts.delete(`${clientId}:${phone}`)),
     wasTextedSince: vi.fn(async () => false),
+    // Built from the texts logged so far, newest first (all at NOW).
+    recentThreads: vi.fn(async (clientId: string) =>
+      events
+        .filter(
+          (event) =>
+            event.client_id === clientId &&
+            event.type === "sms.outbound" &&
+            event.status !== "failed" &&
+            (event.metadata?.purpose === "customer_forward" || event.metadata?.purpose === "owner_reply"),
+        )
+        .reverse()
+        .map((event) => {
+          const forward = event.metadata?.purpose === "customer_forward";
+          return {
+            phone: String(forward ? event.metadata?.customer_phone : event.contact_phone),
+            at: NOW,
+            kind: forward ? ("customer" as const) : ("owner" as const),
+          };
+        }),
+    ),
     sendSms: vi.fn(async (input: SendSmsInput) => {
       sent.push(input);
       return { status: "sent" as const, sid: `SM${sent.length}`, twilioStatus: "queued", error: null };

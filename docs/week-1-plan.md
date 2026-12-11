@@ -148,10 +148,10 @@ For multiple clients, the route becomes `/api/vapi/[clientId]` or maps Vapi's ph
    Text from (912) 555-1234:
    <message>
 
-   Reply to them directly, not to this number.
+   Reply here to answer them.
    ```
 
    - Logged as `sms.outbound` with `purpose` = `customer_forward`.
-   - The owner replies from their own phone. Two-way relay through the business number isn't built.
+   - Built 2026-12-11: the owner replies to that text and the app passes it on from the business number (`owner_reply`); starting with a number picks the customer. See README → "Texts in".
 2. ~~**STOP/HELP double replies.**~~ Answered by real-call test #9: Twilio sent no HELP reply on this number, so the app sends its own (see #4 and #5 above). Re-check if a client's number is put in a Messaging Service with Advanced Opt-Out turned on.
 3. **Inactive clients.** Should `active = false` also stop forwarding calls? Today it only stops texts.

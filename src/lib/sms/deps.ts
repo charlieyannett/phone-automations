@@ -1,5 +1,5 @@
 import { addOptOut, isOptedOut, removeOptOut } from "@/lib/compliance/opt-outs";
-import { logEvent, wasTextedSince } from "@/lib/events/log";
+import { logEvent, recentThreads, wasTextedSince } from "@/lib/events/log";
 import { sendSms } from "@/lib/twilio/send-sms";
 
 import type { MessagingDeps } from "./messaging";
@@ -10,6 +10,7 @@ export const liveMessagingDeps: MessagingDeps = {
   addOptOut,
   removeOptOut,
   wasTextedSince,
+  recentThreads,
   sendSms,
   logEvent,
   now: () => new Date(),

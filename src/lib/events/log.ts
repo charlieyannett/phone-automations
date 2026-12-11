@@ -1,6 +1,6 @@
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
-import type { NewEvent, SmsPurpose } from "./types";
+import type { NewEvent, SmsPurpose, ThreadActivity } from "./types";
 
 const UNIQUE_VIOLATION = "23505";
 
@@ -90,4 +90,37 @@ export async function wasTextedSince(
     throw new Error(`Recent text lookup failed: ${error.message}`);
   }
   return (data?.length ?? 0) > 0;
+}
+
+/**
+ * Recent customer texts forwarded to the owner and owner replies passed on
+ * to customers, newest first. Used to work out who a plain owner reply is for.
+ */
+export async function recentThreads(clientId: string, since: Date): Promise<ThreadActivity[]> {
+  const supabase = createSupabaseAdminClient();
+  const { data, error } = await supabase
+    .from("events")
+    .select("contact_phone, metadata, created_at")
+    .eq("client_id", clientId)
+    .eq("type", "sms.outbound")
+    .in("metadata->>purpose", ["customer_forward", "owner_reply"])
+    .neq("status", "failed")
+    .gte("created_at", since.toISOString())
+    .order("created_at", { ascending: false })
+    .limit(20);
+
+  if (error) {
+    throw new Error(`Recent conversation lookup failed: ${error.message}`);
+  }
+
+  const activity: ThreadActivity[] = [];
+  for (const row of data ?? []) {
+    const metadata = (row.metadata ?? {}) as Record<string, unknown>;
+    const isForward = metadata.purpose === "customer_forward";
+    const phone = isForward ? metadata.customer_phone : row.contact_phone;
+    if (typeof phone === "string" && phone) {
+      activity.push({ phone, at: new Date(row.created_at as string), kind: isForward ? "customer" : "owner" });
+    }
+  }
+  return activity;
 }

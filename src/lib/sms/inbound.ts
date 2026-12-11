@@ -5,6 +5,7 @@ import { getTemplate, renderTemplate, type TemplateKey } from "@/lib/templates";
 
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
 import { handleDoneCommand, parseOwnerCommand, type DoneResult } from "./owner-commands";
+import { handleOwnerReply, type OwnerReplyResult } from "./owner-reply";
 
 /** At most one HELP reply per number in this window, so two auto-responders can't loop. */
 export const HELP_REPLY_COOLDOWN_HOURS = 1 / 6; // 10 minutes
@@ -28,13 +29,15 @@ export type InboundSmsResult =
   | { kind: "stop" | "start" }
   | { kind: "help"; replied: boolean }
   | { kind: "owner_command"; result: DoneResult }
+  | { kind: "owner_reply"; result: OwnerReplyResult }
   | { kind: "message"; forwarded: boolean }
   | { kind: "ignored"; reason: "sender_unreadable" };
 
 /**
  * A text arrived on a client's number. Order matters:
  * 1. compliance keywords (STOP / START / HELP) from anyone, including the owner;
- * 2. `DONE <phone>` from the owner's cell;
+ * 2. from the owner's cell: `DONE <phone>`, otherwise a reply passed on to a
+ *    customer from the business number;
  * 3. anything else from a customer is forwarded to the owner's cell.
  */
 export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDeps): Promise<InboundSmsResult> {
@@ -90,8 +93,17 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: MessagingDe
       );
       return { kind: "owner_command", result };
     }
-    // The owner texting their own business number: nothing to forward.
-    return { kind: "message", forwarded: false };
+    const result = await handleOwnerReply(
+      {
+        client,
+        body,
+        messageSid,
+        mediaCount: req.mediaCount,
+        smsStatusCallbackUrl: req.smsStatusCallbackUrl,
+      },
+      deps,
+    );
+    return { kind: "owner_reply", result };
   }
 
   return { kind: "message", forwarded: await forwardToOwner(req, from, deps) };
@@ -117,7 +129,7 @@ async function forwardToOwner(req: InboundSmsRequest, from: string, deps: Messag
   if (media > 0) {
     lines.push(media === 1 ? "[sent a photo or file]" : `[sent ${media} photos or files]`);
   }
-  lines.push("", "Reply to them directly, not to this number.");
+  lines.push("", "Reply here to answer them.");
 
   const result = await notifyOwner(deps, {
     client: req.client,
