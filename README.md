@@ -144,7 +144,7 @@ Do this once per client. `YOUR_DOMAIN` is your Vercel production domain, e.g. `l
      <Response><Dial>+19125550100</Dial></Response>
      ```
      (use the owner's cell), then select it here.
-   - **Call status changes:** `https://YOUR_DOMAIN/api/twilio/voice/status` → HTTP **POST**. Don't skip this. It's the safety net that texts callers who hang up while it's still ringing.
+   - **Call status changes:** `https://YOUR_DOMAIN/api/twilio/voice/status` → HTTP **POST**. Don't skip this. It's the safety net that records the outcome when a call ends without the `<Dial>` action reporting one (such callers were never asked to press 1, so they aren't texted).
    - Save.
 3. **Point messaging at the app.** `npm run twilio:configure` sets this too. By hand: **Messaging Configuration → A message comes in:** Webhook → `https://YOUR_DOMAIN/api/twilio/sms` → HTTP **POST**. Outbound texts report delivery to `/api/twilio/sms/status` on their own.
 4. **Register for A2P 10DLC before going live.** US carriers block or filter texts from unregistered 10-digit numbers. In the Console: Messaging → Regulatory Compliance (A2P 10DLC). Because you send on behalf of several businesses, each client is normally registered as its own brand with its own campaign and Messaging Service, and you add the client's number to that service. If you attach a number to a Messaging Service, check whether that service's *Integration* settings override the number's incoming-message webhook. Registration takes days to weeks, so start early.
