@@ -3,7 +3,7 @@ import type { AskAssistant, TranscriptLine } from "@/lib/ai/assistant";
 /**
  * Who is handling a customer right now:
  * - "ai": the assistant answers their texts;
- * - "owner": the owner took over (handoff, reply, CALL, a photo); texts are forwarded;
+ * - "owner": the owner has it (handoff, reply, CALL, a photo, or any text forwarded to them); texts are forwarded;
  * - "off": the owner sent AI OFF <number>; it never resets, only AI ON <number> clears it.
  */
 export type ConversationMode = "ai" | "owner" | "off";
@@ -53,15 +53,18 @@ export type ConversationDeps = {
   /**
    * Compare-and-set write for the assistant: succeeds only if the row is
    * still exactly as it was read (`expectedUpdatedAt` = its updated_at_raw,
-   * or null = there was no row). False means someone else changed it first.
+   * or null = there was no row). Returns the row's new updated_at_raw, or
+   * null when someone else changed it first.
    */
-  claimConversation(update: ConversationUpdate, expectedUpdatedAt: string | null): Promise<boolean>;
+  claimConversation(update: ConversationUpdate, expectedUpdatedAt: string | null): Promise<string | null>;
   /** The texts with this customer since `since`, oldest first. */
   conversationHistory(clientId: string, phone: string, since: Date): Promise<TranscriptLine[]>;
-  /** Has this customer texted again (not a compliance keyword) since the text with this MessageSid? */
+  /** Has this customer texted again (not STOP/START/HELP, not blank) since the text with this MessageSid? */
   newerInboundExists(clientId: string, phone: string, messageSid: string): Promise<boolean>;
-  /** The customer's earlier texts nobody has answered or forwarded yet, oldest first. */
-  unansweredTexts(clientId: string, phone: string, excludeSid: string): Promise<string[]>;
+  /** The customer's texts before `currentSid` that the assistant didn't answer and the owner didn't see, oldest first. */
+  unansweredTexts(clientId: string, phone: string, currentSid: string): Promise<string[]>;
+  /** Numbers of people this business has dealt with that these digit runs (full numbers or their last 7-9 digits) match. */
+  matchingContacts(clientId: string, digitRuns: string[]): Promise<string[]>;
   /** Bodies of texts recently sent to the owner (to spot reactions to them and copies of them). */
   recentOwnerTexts(clientId: string, ownerPhone: string, since: Date): Promise<string[]>;
   askAssistant: AskAssistant;

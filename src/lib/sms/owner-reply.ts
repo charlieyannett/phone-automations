@@ -3,7 +3,7 @@ import type { ConversationDeps } from "@/lib/conversations/types";
 import { formatPhoneForDisplay, isTextablePhone, normalizePhone } from "@/lib/phone";
 
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
-import { quotesOurMessage, quotesRecentOwnerText } from "./owner-text-guards";
+import { phoneDigitRuns, quotesOurMessage, quotesRecentOwnerText, runMatchesPhone } from "./owner-text-guards";
 
 /** A plain reply goes to the most recent conversation in this window. */
 export const REPLY_WINDOW_HOURS = 72;
@@ -29,6 +29,7 @@ export type OwnerReplyResult =
   | "sent"
   | "quoted"
   | "malformed_command"
+  | "other_customer_number"
   | "failed"
   | "invalid_number"
   | "no_recent_customer"
@@ -38,7 +39,7 @@ export type OwnerReplyResult =
   | "opted_out";
 
 export type OwnerDeps = MessagingDeps &
-  Pick<ConversationDeps, "saveConversation" | "getConversation" | "recentOwnerTexts">;
+  Pick<ConversationDeps, "saveConversation" | "getConversation" | "recentOwnerTexts" | "matchingContacts">;
 
 /** Text the owner a note from the business number (only when something needs their attention). */
 export function makeTell(
@@ -157,6 +158,19 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: OwnerDeps):
   const message = target.rest;
   const shown = formatPhoneForDisplay(target.phone);
 
+  if (target.routedBy === "latest") {
+    const other = await otherCustomerNumber(client, target.phone, message, deps);
+    if (other) {
+      // e.g. "Done with 9125559876", or a reaction (in any language) to a
+      // notice naming another customer: it would hand them that number.
+      await tell(
+        `Nothing was sent. Your text has another customer's number in it, ${formatPhoneForDisplay(other)}, and would have gone to ${shown}. To text a customer, start with their number, like: 9125551234 On my way. For a review request, text just DONE and their number.`,
+        { reason: "other_customer_number" },
+      );
+      return "other_customer_number";
+    }
+  }
+
   if (!message) {
     await tell(
       media > 0
@@ -201,6 +215,19 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: OwnerDeps):
     });
   }
   return "sent";
+}
+
+/**
+ * A number in the owner's text (in full, or its last 7-9 digits) that belongs
+ * to someone this business has dealt with, other than the customer it's going
+ * to. The business's own numbers don't count.
+ */
+async function otherCustomerNumber(client: Client, to: string, message: string, deps: OwnerDeps): Promise<string | null> {
+  const own = [to, normalizePhone(client.owner_cell), normalizePhone(client.twilio_number)].filter((p): p is string => Boolean(p));
+  const runs = phoneDigitRuns(message).filter((digits) => !own.some((phone) => runMatchesPhone(digits, phone)));
+  if (runs.length === 0) return null;
+  const matches = await deps.matchingContacts(client.id, runs);
+  return matches.find((phone) => !own.includes(phone)) ?? null;
 }
 
 /**

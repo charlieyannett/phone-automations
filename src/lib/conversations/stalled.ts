@@ -12,6 +12,9 @@ export const STALLED_AFTER_MINUTES = 30;
 /** Conversations handled per run; the rest wait for the next run. */
 export const STALLED_BATCH = 20;
 
+/** Stop starting new conversations after this long, well inside the route's 300-second limit. */
+export const STALLED_TIME_BUDGET_MS = 200_000;
+
 export type StalledDeps = InboundDeps & {
   findStalledConversations(before: Date, limit: number): Promise<Conversation[]>;
   getClient(id: string): Promise<Client | null>;
@@ -24,18 +27,27 @@ export type StalledResult = { handedOff: number; skipped: number; failed: number
  * owner never got the details they gave. Send the owner a summary (nothing
  * goes to the customer) and hand the conversation over. The handoff is a
  * compare-and-set, so overlapping runs, or a text arriving meanwhile, can't
- * cause a second summary; if the summary can't be delivered the handoff is
- * undone so the next run tries again.
+ * cause a second summary. If the summary isn't delivered (Twilio fails, or
+ * anything throws), the handoff is undone so the next run tries again,
+ * unless the conversation changed meanwhile (e.g. the customer texted and
+ * the owner got that).
  */
 export async function handOffStalledConversations(
   deps: StalledDeps,
-  options: { smsStatusCallbackUrl?: string } = {},
+  options: { smsStatusCallbackUrl?: string; timeBudgetMs?: number } = {},
 ): Promise<StalledResult> {
   const result: StalledResult = { handedOff: 0, skipped: 0, failed: 0 };
-  const before = new Date(deps.now().getTime() - STALLED_AFTER_MINUTES * 60 * 1000);
+  const startedAt = deps.now().getTime();
+  const budget = options.timeBudgetMs ?? STALLED_TIME_BUDGET_MS;
+  const before = new Date(startedAt - STALLED_AFTER_MINUTES * 60 * 1000);
   const stalled = await deps.findStalledConversations(before, STALLED_BATCH);
 
   for (const conversation of stalled) {
+    if (deps.now().getTime() - startedAt > budget) {
+      // The rest are still mode "ai" and stalled: the next run picks them up.
+      break;
+    }
+    let claimedAt: string | null = null;
     try {
       const client = await deps.getClient(conversation.client_id);
       if (!client) {
@@ -50,7 +62,7 @@ export async function handOffStalledConversations(
         deps,
       );
 
-      const claimed = await deps.claimConversation(
+      claimedAt = await deps.claimConversation(
         {
           client_id: client.id,
           phone: conversation.phone,
@@ -61,7 +73,7 @@ export async function handOffStalledConversations(
         },
         conversation.updated_at_raw,
       );
-      if (!claimed) {
+      if (!claimedAt) {
         result.skipped += 1;
         continue;
       }
@@ -74,21 +86,16 @@ export async function handOffStalledConversations(
         metadata: { customer_phone: conversation.phone, label, stalled: true, ai_turns: conversation.ai_turns },
       });
       if (sent && sent.status !== "sent") {
-        // Undo the handoff so the next run retries the summary.
-        await deps.saveConversation({
-          client_id: client.id,
-          phone: conversation.phone,
-          mode: "ai",
-          ai_turns: conversation.ai_turns,
-          summary: null,
-          handed_off_at: null,
-        });
+        await undoHandoff(deps, conversation, claimedAt);
         result.failed += 1;
         continue;
       }
       result.handedOff += 1;
     } catch (error) {
       result.failed += 1;
+      if (claimedAt) {
+        await undoHandoff(deps, conversation, claimedAt).catch(() => undefined);
+      }
       await deps.logEvent({
         client_id: conversation.client_id,
         type: "system.error",
@@ -99,4 +106,19 @@ export async function handOffStalledConversations(
     }
   }
   return result;
+}
+
+/** Give the conversation back to the assistant so the next run retries, only if nothing changed it since the handoff. */
+async function undoHandoff(deps: StalledDeps, conversation: Conversation, claimedAt: string): Promise<void> {
+  await deps.claimConversation(
+    {
+      client_id: conversation.client_id,
+      phone: conversation.phone,
+      mode: "ai",
+      ai_turns: conversation.ai_turns,
+      summary: null,
+      handed_off_at: null,
+    },
+    claimedAt,
+  );
 }

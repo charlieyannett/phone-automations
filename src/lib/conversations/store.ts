@@ -1,5 +1,6 @@
 import type { TranscriptLine } from "@/lib/ai/assistant";
-import { classifyKeyword } from "@/lib/compliance/keywords";
+import { isComplianceKeyword } from "@/lib/compliance/keywords";
+import { phoneCandidates } from "@/lib/sms/owner-text-guards";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "./types";
@@ -55,14 +56,14 @@ export async function saveConversation(update: ConversationUpdate): Promise<void
   }
 }
 
-export async function claimConversation(update: ConversationUpdate, expectedUpdatedAt: string | null): Promise<boolean> {
+export async function claimConversation(update: ConversationUpdate, expectedUpdatedAt: string | null): Promise<string | null> {
   const supabase = createSupabaseAdminClient();
 
   if (expectedUpdatedAt === null) {
     // There was no row: only one webhook may create it.
-    const { error } = await supabase.from("conversations").insert(toRow(update));
-    if (!error) return true;
-    if (error.code === UNIQUE_VIOLATION) return false;
+    const { data, error } = await supabase.from("conversations").insert(toRow(update)).select("updated_at");
+    if (!error) return (data?.[0]?.updated_at as string | undefined) ?? null;
+    if (error.code === UNIQUE_VIOLATION) return null;
     throw new Error(`Claiming conversation failed: ${error.message}`);
   }
 
@@ -72,11 +73,11 @@ export async function claimConversation(update: ConversationUpdate, expectedUpda
     .eq("client_id", update.client_id)
     .eq("phone", update.phone)
     .eq("updated_at", expectedUpdatedAt)
-    .select("phone");
+    .select("updated_at");
   if (error) {
     throw new Error(`Claiming conversation failed: ${error.message}`);
   }
-  return (data?.length ?? 0) > 0;
+  return (data?.[0]?.updated_at as string | undefined) ?? null;
 }
 
 export async function conversationHistory(clientId: string, phone: string, since: Date): Promise<TranscriptLine[]> {
@@ -137,7 +138,7 @@ export async function newerInboundExists(clientId: string, phone: string, messag
 
   const { data, error } = await supabase
     .from("events")
-    .select("body")
+    .select("body, metadata")
     .eq("client_id", clientId)
     .eq("type", "sms.inbound")
     .eq("contact_phone", phone)
@@ -147,51 +148,89 @@ export async function newerInboundExists(clientId: string, phone: string, messag
   if (error) {
     throw new Error(`Inbound lookup failed: ${error.message}`);
   }
-  // STOP / HELP / START are answered by the compliance handler, never by the
-  // assistant, so they don't take over answering this text.
-  return (data ?? []).some((row) => !classifyKeyword(row.body as string | null));
+  return (data ?? []).some((row) => takesOverAnswering(row.body as string | null, row.metadata as Record<string, unknown> | null));
+}
+
+/**
+ * Does a newer text from the customer take over answering an older one?
+ * STOP / HELP / START are answered by the compliance handler, never by the
+ * assistant, and a blank text with no photo is dropped, so neither does.
+ * Shared with the test harness.
+ */
+export function takesOverAnswering(body: string | null | undefined, metadata: Record<string, unknown> | null | undefined): boolean {
+  const text = (body ?? "").trim();
+  if (!text && Number(metadata?.media_count ?? 0) === 0) return false;
+  return !isComplianceKeyword(text);
 }
 
 /** How far back a forward looks for the customer's earlier, unseen texts. */
 const UNANSWERED_WINDOW_HOURS = 24;
 
+/** Logged (with the text's MessageSid) when a text was handled as STOP, START (including YES) or HELP. */
+const COMPLIANCE_EVENTS = ["optout.stop", "optout.start", "optout.help"];
+
 /**
- * The customer's texts since the business last replied to them or the owner
- * last saw their messages (a forward or a summary), oldest first, leaving out
- * `excludeSid` and compliance keywords. A forward includes these, so a text
- * the assistant set aside for a newer one is never lost.
+ * The customer's texts, older than `currentSid`, that neither the assistant
+ * answered nor the owner saw (in a forward or a summary), oldest first,
+ * leaving out compliance keywords. A forward includes these, so a text the
+ * assistant set aside for a newer one is never lost.
  */
-export async function unansweredTexts(clientId: string, phone: string, excludeSid: string): Promise<string[]> {
+export async function unansweredTexts(clientId: string, phone: string, currentSid: string): Promise<string[]> {
   const supabase = createSupabaseAdminClient();
   const since = new Date(Date.now() - UNANSWERED_WINDOW_HOURS * 60 * 60 * 1000);
   const { data, error } = await supabase
     .from("events")
     .select("type, status, body, twilio_sid, contact_phone, metadata")
     .eq("client_id", clientId)
-    .in("type", ["sms.inbound", "sms.outbound"])
+    .in("type", ["sms.inbound", "sms.outbound", ...COMPLIANCE_EVENTS])
     .or(`contact_phone.eq.${phone},metadata->>customer_phone.eq.${phone}`)
     .gte("created_at", since.toISOString())
     .order("created_at", { ascending: false })
-    .limit(40);
+    .limit(60);
   if (error) {
     throw new Error(`Unanswered texts lookup failed: ${error.message}`);
   }
-  return collectUnanswered(data ?? [], phone, excludeSid);
+  return collectUnanswered(data ?? [], phone, currentSid);
 }
 
-/** Shared with the test harness: walk events newest first until the customer was last answered or seen. */
-export function collectUnanswered(
-  rowsNewestFirst: { type: string; status?: string | null; body?: string | null; twilio_sid?: string | null; contact_phone?: string | null; metadata?: Record<string, unknown> | null }[],
-  phone: string,
-  excludeSid: string,
-): string[] {
+type EventRow = {
+  type: string;
+  status?: string | null;
+  body?: string | null;
+  twilio_sid?: string | null;
+  contact_phone?: string | null;
+  metadata?: Record<string, unknown> | null;
+};
+
+/**
+ * Shared with the test harness. Walks events newest first. An assistant
+ * reply or a forward/summary to the owner records the text it answered
+ * (`in_reply_to`): that text and everything before it are covered. Texts
+ * newer than the current one get their own turn, so they're left out. Owner
+ * replies, HELP replies and review requests don't count: they were written
+ * without seeing a text the assistant set aside.
+ */
+export function collectUnanswered(rowsNewestFirst: EventRow[], phone: string, currentSid: string): string[] {
   const texts: string[] = [];
+  const coveredThrough = new Set<string>();
+  const compliance = new Set<string>();
+  let reachedCurrent = !rowsNewestFirst.some((row) => row.type === "sms.inbound" && row.twilio_sid === currentSid);
+
   for (const row of rowsNewestFirst) {
     const metadata = row.metadata ?? {};
+    if (COMPLIANCE_EVENTS.includes(row.type)) {
+      if (row.twilio_sid) compliance.add(row.twilio_sid);
+      continue;
+    }
     if (row.type === "sms.inbound" && row.contact_phone === phone) {
-      if (row.twilio_sid === excludeSid) continue;
+      if (row.twilio_sid === currentSid) {
+        reachedCurrent = true;
+        continue;
+      }
+      if (!reachedCurrent) continue;
+      if (row.twilio_sid && coveredThrough.has(row.twilio_sid)) break;
       const body = (row.body ?? "").trim();
-      if (classifyKeyword(body)) continue;
+      if ((row.twilio_sid && compliance.has(row.twilio_sid)) || isComplianceKeyword(body)) continue;
       const media = Number(metadata.media_count ?? 0);
       const note = media > 0 ? `[sent ${media === 1 ? "a photo or file" : `${media} photos or files`}]` : "";
       const text = [body, note].filter(Boolean).join(" ");
@@ -200,11 +239,43 @@ export function collectUnanswered(
     }
     if (row.type !== "sms.outbound" || row.status === "failed") continue;
     const purpose = typeof metadata.purpose === "string" ? metadata.purpose : "";
-    const answered = row.contact_phone === phone && BUSINESS_PURPOSES.has(purpose);
-    const seenByOwner = metadata.customer_phone === phone && (purpose === "customer_forward" || purpose === "lead_summary");
-    if (answered || seenByOwner) break;
+    const answered = purpose === "ai_reply" && row.contact_phone === phone;
+    // The assistant's first-reply heads-up shows the owner one text; the reply before it covers that one.
+    const seenByOwner =
+      metadata.customer_phone === phone &&
+      ((purpose === "customer_forward" && metadata.assistant !== true) || purpose === "lead_summary");
+    if (!answered && !seenByOwner) continue;
+    if (typeof metadata.in_reply_to === "string") {
+      coveredThrough.add(metadata.in_reply_to);
+      continue;
+    }
+    // No record of which text it covered (the stalled-conversation summary): everything before it.
+    if (!reachedCurrent) return [];
+    break;
   }
   return texts.reverse();
+}
+
+/**
+ * Which of these digit runs from an owner's text are numbers (or the end of
+ * numbers) of people this business has dealt with: callers, texters, leads.
+ */
+export async function matchingContacts(clientId: string, digitRuns: string[]): Promise<string[]> {
+  const supabase = createSupabaseAdminClient();
+  const found = new Set<string>();
+  for (const digits of [...new Set(digitRuns)].slice(0, 5)) {
+    const { exact, suffix } = phoneCandidates(digits);
+    let query = supabase.from("events").select("contact_phone").eq("client_id", clientId);
+    query = suffix ? query.like("contact_phone", `%${suffix}`) : query.in("contact_phone", exact);
+    const { data, error } = await query.limit(5);
+    if (error) {
+      throw new Error(`Contact lookup failed: ${error.message}`);
+    }
+    for (const row of data ?? []) {
+      if (typeof row.contact_phone === "string") found.add(row.contact_phone);
+    }
+  }
+  return [...found];
 }
 
 /** Bodies of texts sent to the owner recently, to recognize reactions to and copies of them. */

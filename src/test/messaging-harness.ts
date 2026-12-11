@@ -1,11 +1,11 @@
 import { vi } from "vitest";
 
 import type { AssistantDecision, TranscriptLine } from "@/lib/ai/assistant";
-import { classifyKeyword } from "@/lib/compliance/keywords";
-import { collectUnanswered } from "@/lib/conversations/store";
+import { collectUnanswered, takesOverAnswering } from "@/lib/conversations/store";
 import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "@/lib/conversations/types";
 import type { NewEvent } from "@/lib/events/types";
 import type { InboundDeps } from "@/lib/sms/assistant-flow";
+import { phoneCandidates } from "@/lib/sms/owner-text-guards";
 import type { SendSmsInput } from "@/lib/twilio/send-sms";
 
 export const NOW = new Date("2026-12-05T15:00:00Z");
@@ -33,7 +33,7 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
   let writes = 0;
 
   /** Every write gets a new updated_at_raw, like the database trigger. */
-  const write = (update: ConversationUpdate) => {
+  const write = (update: ConversationUpdate): string => {
     const key = `${update.client_id}:${update.phone}`;
     const previous = conversations.get(key);
     writes += 1;
@@ -44,6 +44,7 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
       updated_at: NOW,
       updated_at_raw: `${NOW.toISOString()}#${writes}`,
     });
+    return `${NOW.toISOString()}#${writes}`;
   };
 
   const deps: InboundDeps = {
@@ -89,9 +90,8 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
     }),
     claimConversation: vi.fn(async (update: ConversationUpdate, expectedUpdatedAt: string | null) => {
       const current = conversations.get(`${update.client_id}:${update.phone}`);
-      if ((current?.updated_at_raw ?? null) !== expectedUpdatedAt) return false;
-      write(update);
-      return true;
+      if ((current?.updated_at_raw ?? null) !== expectedUpdatedAt) return null;
+      return write(update);
     }),
     newerInboundExists: vi.fn(async (clientId: string, phone: string, messageSid: string) => {
       const own = events.findIndex((e) => e.type === "sms.inbound" && e.twilio_sid === messageSid);
@@ -99,19 +99,34 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
         own >= 0 &&
         events
           .slice(own + 1)
-          .some((e) => e.type === "sms.inbound" && e.client_id === clientId && e.contact_phone === phone && !classifyKeyword(e.body))
+          .some(
+            (e) =>
+              e.type === "sms.inbound" &&
+              e.client_id === clientId &&
+              e.contact_phone === phone &&
+              takesOverAnswering(e.body, e.metadata),
+          )
       );
     }),
-    unansweredTexts: vi.fn(async (clientId: string, phone: string, excludeSid: string) =>
+    unansweredTexts: vi.fn(async (clientId: string, phone: string, currentSid: string) =>
       collectUnanswered(
         events
-          .filter((e) => e.client_id === clientId && (e.type === "sms.inbound" || e.type === "sms.outbound"))
+          .filter((e) => e.client_id === clientId && /^(sms\.inbound|sms\.outbound|optout\.)/.test(e.type))
           .filter((e) => e.contact_phone === phone || e.metadata?.customer_phone === phone)
           .reverse(),
         phone,
-        excludeSid,
+        currentSid,
       ),
     ),
+    matchingContacts: vi.fn(async (clientId: string, digitRuns: string[]) => {
+      const known = new Set(events.filter((e) => e.client_id === clientId && e.contact_phone).map((e) => e.contact_phone as string));
+      return [...known].filter((phone) =>
+        digitRuns.some((digits) => {
+          const { exact, suffix } = phoneCandidates(digits);
+          return exact.includes(phone) || (suffix !== null && phone.endsWith(suffix));
+        }),
+      );
+    }),
     recentOwnerTexts: vi.fn(async (clientId: string, ownerPhone: string) =>
       events
         .filter((e) => e.client_id === clientId && e.type === "sms.outbound" && e.contact_phone === ownerPhone && e.body)

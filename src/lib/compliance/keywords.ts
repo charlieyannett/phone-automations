@@ -30,3 +30,13 @@ export function classifyKeyword(body: string | null | undefined): Keyword | null
   if (word === "YES") return { kind: "yes", word };
   return null;
 }
+
+/**
+ * STOP, START or HELP: always handled by the compliance replies, never by the
+ * assistant or the owner. A bare "Yes" isn't one: it only re-subscribes
+ * someone opted out, and from anyone else it's an ordinary reply.
+ */
+export function isComplianceKeyword(body: string | null | undefined): boolean {
+  const keyword = classifyKeyword(body);
+  return keyword !== null && keyword.kind !== "yes";
+}

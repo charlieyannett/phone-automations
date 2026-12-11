@@ -33,7 +33,8 @@ export type AssistantRequest = {
   smsStatusCallbackUrl?: string;
 };
 
-function isFresh(existing: Conversation | null, deps: InboundDeps): boolean {
+/** No conversation yet, or none in the last CONVERSATION_RESET_DAYS: the assistant starts over. */
+export function isFresh(existing: Conversation | null, deps: InboundDeps): boolean {
   return !existing || existing.updated_at < hoursAgo(deps, CONVERSATION_RESET_DAYS * 24);
 }
 
@@ -99,13 +100,15 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
   if (await deps.isOptedOut(client.id, from)) {
     return "not_used";
   }
+  if (await deps.newerInboundExists(client.id, from, req.messageSid)) {
+    // The newer text's turn covers this one: the assistant reads both, a
+    // handoff summary includes both, and a forward carries this one along.
+    return "superseded";
+  }
   const now = await deps.getConversation(client.id, from);
   if (now && now.updated_at_raw !== existing?.updated_at_raw && now.mode !== "ai") {
     // The owner took over (or switched the assistant off): they get this text.
     return "not_used";
-  }
-  if (await deps.newerInboundExists(client.id, from, req.messageSid)) {
-    return "superseded";
   }
 
   const turn = aiTurns + 1;
@@ -146,12 +149,9 @@ export async function answerWithAssistant(req: AssistantRequest, deps: InboundDe
   await notifySafely(req, deps, async () => {
     if (handoff) {
       // Sent even if the closing text to the customer failed: the owner must get the details.
-      await notifyOwner(deps, {
-        client,
+      await sendSummary(req, deps, {
         body: `${decision.urgent ? "🚨 URGENT " : "🔥 "}${decision.label}: ${shown}\n${summary}\n\nReply here to text them, or CALL to ring them now.`,
-        purpose: "lead_summary",
-        statusCallback: req.smsStatusCallbackUrl,
-        metadata: { customer_phone: from, label: decision.label, urgent: decision.urgent, ai_turns: turn },
+        metadata: { label: decision.label, urgent: decision.urgent, ai_turns: turn },
       });
     } else if (aiTurns === 0) {
       await notifyOwner(deps, {
@@ -185,17 +185,50 @@ async function handOffForPhoto(req: AssistantRequest, existing: Conversation, de
   const caption = req.body.trim() ? ` with: "${req.body.trim().slice(0, 200)}"` : "";
   let delivered = false;
   await notifySafely(req, deps, async () => {
-    const result = await notifyOwner(deps, {
-      client,
+    delivered = await sendSummary(req, deps, {
       body: `📷 ${label}: ${formatPhoneForDisplay(from)} sent ${photos}${caption}\n${summary}\n\nReply here to text them, or CALL to ring them now.`,
-      purpose: "lead_summary",
-      statusCallback: req.smsStatusCallbackUrl,
-      metadata: { customer_phone: from, label, photo: true, ai_turns: existing.ai_turns },
+      metadata: { label, photo: true, ai_turns: existing.ai_turns },
     });
-    delivered = result?.status === "sent";
   });
   // If the owner couldn't be told, forward the text the usual way as well.
   return delivered ? "handed_off" : "not_used";
+}
+
+/**
+ * Send the owner a handoff summary, trying once more if Twilio fails (the
+ * conversation is already theirs, so nothing else will send it). An owner
+ * who can't be texted at all isn't retried. Logs when it never got through.
+ */
+async function sendSummary(
+  req: AssistantRequest,
+  deps: InboundDeps,
+  input: { body: string; metadata: Record<string, unknown> },
+): Promise<boolean> {
+  const send = () =>
+    notifyOwner(deps, {
+      client: req.client,
+      body: input.body,
+      purpose: "lead_summary",
+      statusCallback: req.smsStatusCallbackUrl,
+      // in_reply_to: this summary covers that text and everything before it.
+      metadata: { customer_phone: req.from, in_reply_to: req.messageSid, ...input.metadata },
+    });
+  let result = await send();
+  if (result && result.status !== "sent") {
+    result = await send();
+  }
+  if (result?.status === "sent") {
+    return true;
+  }
+  await deps.logEvent({
+    client_id: req.client.id,
+    type: "system.error",
+    contact_phone: req.from,
+    twilio_sid: req.messageSid,
+    body: result ? `Owner summary not delivered: ${result.error}` : "Owner can't be texted",
+    metadata: { stage: "owner_summary_undelivered" },
+  });
+  return false;
 }
 
 async function notifySafely(req: AssistantRequest, deps: InboundDeps, run: () => Promise<void>): Promise<void> {

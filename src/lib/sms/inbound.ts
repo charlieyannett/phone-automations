@@ -1,9 +1,16 @@
 import type { Client } from "@/lib/clients/types";
 import { classifyKeyword } from "@/lib/compliance/keywords";
+import { fallbackSummary } from "@/lib/conversations/summary";
 import { formatPhoneForDisplay, normalizePhone } from "@/lib/phone";
 import { getTemplate, renderTemplate, type TemplateKey } from "@/lib/templates";
 
-import { answerWithAssistant, type AssistantOutcome, type InboundDeps } from "./assistant-flow";
+import {
+  answerWithAssistant,
+  HISTORY_WINDOW_HOURS,
+  isFresh,
+  type AssistantOutcome,
+  type InboundDeps,
+} from "./assistant-flow";
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
 import { handleDoneCommand, parseOwnerCommand, type DoneResult } from "./owner-commands";
 import { handleOwnerReply, makeTell, type OwnerReplyResult } from "./owner-reply";
@@ -22,6 +29,9 @@ export const HELP_REPLY_COOLDOWN_HOURS = 1 / 6; // 10 minutes
 
 /** Longest customer message forwarded to the owner; the full text is always in events. */
 export const MAX_FORWARDED_CHARS = 1000;
+
+/** Longest "what they told the assistant" note added to a forward (a text can be at most 1,600 characters). */
+const MAX_CONTEXT_CHARS = 300;
 
 export type InboundSmsRequest = {
   client: Client;
@@ -130,9 +140,10 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps
     if (ai) {
       return { kind: "owner_ai", result: await handleAiCommand({ ...context, ...ai }, deps) };
     }
-    const malformed = malformedCommand(body);
+    const ownNumbers = [normalizePhone(client.owner_cell), normalizePhone(client.twilio_number)].filter((p): p is string => Boolean(p));
+    const malformed = malformedCommand(body, ownNumbers);
     if (malformed) {
-      // e.g. "DONE 9125559876 thanks": never pass a command with a customer's number on to someone else.
+      // e.g. "DONE with 9125559876": never pass a command with a customer's number on to someone else.
       await makeTell(deps, client, { messageSid, smsStatusCallbackUrl: req.smsStatusCallbackUrl })(
         `Nothing was sent. To use ${malformed}, text just ${malformed} and the number, like: ${malformed} 9125551234. To give a customer a number, start your reply with their number first.`,
         { reason: "malformed_command" },
@@ -172,31 +183,51 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps
     });
   }
 
-  const forwarded = await forwardToOwner(req, from, deps);
-  if (body.trim() || (req.mediaCount ?? 0) > 0) {
-    await settleAfterForward(client, from, messageSid, deps);
+  const forward = await forwardToOwner(req, from, deps);
+  if (forward.sent) {
+    await settleAfterForward(client, from, messageSid, deps, forward.summary);
   }
-  return { kind: "message", forwarded };
+  return { kind: "message", forwarded: forward.sent };
 }
 
 /**
  * The owner now has this customer's text, so they're handling the
- * conversation: an assistant conversation becomes the owner's, and the
- * conversation's last-activity time moves on (the 7-day reset and the
- * stalled-conversation job both count from it). A customer set to AI OFF
- * stays off. Never throws: the text has already been forwarded.
+ * conversation: it becomes the owner's (created if needed, so the assistant
+ * doesn't start answering someone the owner was just told to answer), and
+ * its last-activity time moves on (the 7-day reset and the stalled job both
+ * count from it). A customer set to AI OFF stays off, and one set to
+ * AI ON <number> while the line's assistant is off keeps waiting for it.
+ * Not called when the forward failed: an assistant conversation then stays
+ * the assistant's, so the stalled-conversation job still sends the owner a
+ * summary. Never throws: the text has already been forwarded.
  */
-async function settleAfterForward(client: Client, from: string, messageSid: string, deps: InboundDeps): Promise<void> {
+async function settleAfterForward(
+  client: Client,
+  from: string,
+  messageSid: string,
+  deps: InboundDeps,
+  summary: string | null,
+): Promise<void> {
   try {
     const existing = await deps.getConversation(client.id, from);
-    if (existing) {
-      await deps.saveConversation({
-        client_id: client.id,
-        phone: from,
-        mode: existing.mode === "off" ? "off" : "owner",
-        ai_turns: existing.ai_turns,
-      });
+    const assistantOn = client.active && client.ai_enabled;
+    if (!existing) {
+      if (assistantOn) {
+        await deps.saveConversation({ client_id: client.id, phone: from, mode: "owner", ai_turns: 0 });
+      }
+      return;
     }
+    if (existing.mode === "off" || (existing.mode === "ai" && existing.ai_turns === 0 && !assistantOn)) {
+      await deps.saveConversation({ client_id: client.id, phone: from, mode: existing.mode, ai_turns: existing.ai_turns });
+      return;
+    }
+    await deps.saveConversation({
+      client_id: client.id,
+      phone: from,
+      mode: "owner",
+      ai_turns: existing.ai_turns,
+      ...(summary ? { summary, handed_off_at: deps.now() } : {}),
+    });
   } catch (error) {
     await deps.logEvent({
       client_id: client.id,
@@ -209,18 +240,38 @@ async function settleAfterForward(client: Client, from: string, messageSid: stri
   }
 }
 
+/** Keep the first `max` characters, marking the cut. */
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max).trimEnd()}…` : text;
+}
+
 /**
  * Pass a customer's text on to the owner, so a reply to the missed-call or
  * lead text doesn't die in the logs. Sent even when the client is inactive:
  * like call forwarding, it's the owner's own line, not an automated text to
- * the customer.
+ * the customer. If the assistant was partway through a conversation with
+ * them, the owner also gets what the customer told it so far (`summary`).
  */
-async function forwardToOwner(req: InboundSmsRequest, from: string, deps: InboundDeps): Promise<boolean> {
+async function forwardToOwner(
+  req: InboundSmsRequest,
+  from: string,
+  deps: InboundDeps,
+): Promise<{ sent: boolean; summary: string | null }> {
   const text = req.body.trim();
   const media = req.mediaCount ?? 0;
   if (!text && media === 0) {
-    return false;
+    return { sent: false, summary: null };
   }
+
+  const logError = (error: unknown, stage: string) =>
+    deps.logEvent({
+      client_id: req.client.id,
+      type: "system.error",
+      contact_phone: from,
+      twilio_sid: req.messageSid,
+      body: error instanceof Error ? error.message : String(error),
+      metadata: { stage },
+    });
 
   // Earlier texts nobody has answered or seen yet (e.g. one the assistant
   // set aside for this newer text) travel with this one, so none is lost.
@@ -228,23 +279,36 @@ async function forwardToOwner(req: InboundSmsRequest, from: string, deps: Inboun
   try {
     earlier = await deps.unansweredTexts(req.client.id, from, req.messageSid);
   } catch (error) {
-    await deps.logEvent({
-      client_id: req.client.id,
-      type: "system.error",
-      contact_phone: from,
-      twilio_sid: req.messageSid,
-      body: error instanceof Error ? error.message : String(error),
-      metadata: { stage: "unanswered_texts" },
-    });
+    await logError(error, "unanswered_texts");
   }
 
+  // The assistant was partway through (it failed, lost a race, or was
+  // switched off): the forward only carries texts since its last reply, so
+  // add what the customer told it, or the owner would have to ask again.
+  let summary: string | null = null;
+  try {
+    const conversation = await deps.getConversation(req.client.id, from);
+    if (conversation && conversation.mode === "ai" && conversation.ai_turns > 0 && !isFresh(conversation, deps)) {
+      summary = fallbackSummary(await deps.conversationHistory(req.client.id, from, hoursAgo(deps, HISTORY_WINDOW_HOURS)));
+    }
+  } catch (error) {
+    await logError(error, "forward_context");
+  }
+
+  // The newest text always fits whole; older ones are shortened first.
+  const current = clip(text, MAX_FORWARDED_CHARS);
+  const older = earlier.length > 0 ? clip(earlier.join("\n"), Math.max(MAX_FORWARDED_CHARS - current.length - 1, 80)) : "";
+
   const lines = [`Text from ${formatPhoneForDisplay(from)}:`];
-  const combined = [...earlier, text].filter(Boolean).join("\n");
+  const combined = [older, current].filter(Boolean).join("\n");
   if (combined) {
-    lines.push(combined.length > MAX_FORWARDED_CHARS ? `${combined.slice(0, MAX_FORWARDED_CHARS).trimEnd()}…` : combined);
+    lines.push(combined);
   }
   if (media > 0) {
     lines.push(media === 1 ? "[sent a photo or file]" : `[sent ${media} photos or files]`);
+  }
+  if (summary) {
+    lines.push("", clip(`The assistant had been texting them. ${summary}`, MAX_CONTEXT_CHARS));
   }
   lines.push("", "Reply here to answer them.");
 
@@ -255,7 +319,7 @@ async function forwardToOwner(req: InboundSmsRequest, from: string, deps: Inboun
     statusCallback: req.smsStatusCallbackUrl,
     metadata: { customer_phone: from, in_reply_to: req.messageSid },
   });
-  return result?.status === "sent";
+  return { sent: result?.status === "sent", summary };
 }
 
 /** Compliance replies go out even to opted-out numbers and inactive clients: carriers require them. */

@@ -13,7 +13,6 @@ import { ASK_REPLY, makeMessagingDeps, NOW } from "./messaging-harness";
 const client = makeClient({ ai_enabled: true });
 const OWNER = client.owner_cell;
 const JANE = "+19125551234";
-const BOB = "+19125559876";
 const DAY = 24 * 60 * 60 * 1000;
 
 let sid = 0;
@@ -88,9 +87,8 @@ describe("a text the assistant sets aside for a newer one is never lost", () => 
     await send(JANE, "First question");
     vi.mocked(h.deps.askAssistant).mockRejectedValueOnce(new Error("down"));
     await send(JANE, "Second question");
-    const forward = sentTo(OWNER).at(-1)?.body ?? "";
-    expect(forward).toContain("Second question");
-    expect(forward).not.toContain("First question");
+    // The texts block has only the new text (what the assistant heard so far follows separately).
+    expect(sentTo(OWNER).at(-1)?.body.split("\n\n")[0]).toBe("Text from (912) 555-1234:\nSecond question");
   });
 });
 

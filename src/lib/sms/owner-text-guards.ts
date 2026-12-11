@@ -29,16 +29,45 @@ export function commandArgument(rest: string, options: { bareWithPunctuation?: b
 }
 
 /**
- * "DONE 9125559876 thanks", "CALL 9125559876 now", "AI OFF 9125559876 please":
- * a command word and a full number with extra words. Not a valid command, and
- * never passed on to a customer (it would hand them another customer's number).
+ * The digit runs in a text that could be phone numbers or parts of one:
+ * 7+ digits, with spaces, dots, dashes or brackets between them.
  */
-export function malformedCommand(body: string): string | null {
-  const match = /^\s*(done|call|ai\s+(?:on|off))\b[\s:,-]*([\s\S]*)$/i.exec(body);
+export function phoneDigitRuns(text: string): string[] {
+  const runs = text.match(/\+?\(?\d(?:[\d()-]|[.\s](?=[\d(]))*\d\)?/g) ?? [];
+  return runs.map((run) => run.replace(/\D/g, "")).filter((digits) => digits.length >= 7);
+}
+
+/**
+ * How a digit run can match a stored E.164 number: a full number (10 digits,
+ * or 11 starting with 1; longer runs may be two numbers run together, so both
+ * ends are tried), or the end of one (7-9 digits).
+ */
+export function phoneCandidates(digits: string): { exact: string[]; suffix: string | null } {
+  if (digits.length === 10) return { exact: [`+1${digits}`], suffix: null };
+  if (digits.length === 11 && digits.startsWith("1")) return { exact: [`+${digits}`], suffix: null };
+  if (digits.length > 11) return { exact: [`+1${digits.slice(0, 10)}`, `+1${digits.slice(-10)}`], suffix: null };
+  return { exact: [], suffix: digits };
+}
+
+/** Is this digit run (all of it, or the end of it) the given E.164 number? */
+export function runMatchesPhone(digits: string, phone: string): boolean {
+  const { exact, suffix } = phoneCandidates(digits);
+  return exact.includes(phone) || (suffix !== null && phone.replace(/\D/g, "").endsWith(suffix));
+}
+
+/**
+ * "DONE with 9125559876", "Done. 9125559876 thanks", "CALL 9125559876 now",
+ * "AI OFF for 9125559876": a command word, then anything with a phone number
+ * in it. Not a valid command (those were tried first), and never passed on to
+ * a customer, because it would hand them another customer's number. The
+ * business's own numbers (`allowed`, e.g. "Done! Call me at <owner cell>")
+ * don't count.
+ */
+export function malformedCommand(body: string, allowed: string[] = []): string | null {
+  const match = /^\s*(done|call|ai\s+(?:on|off))\b([\s\S]*)$/i.exec(body);
   if (!match) return null;
-  const rest = match[2].trim();
-  const number = /^(\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?!\d)/.exec(rest);
-  return number && rest.slice(number[0].length).trim() ? match[1].toUpperCase().replace(/\s+/g, " ") : null;
+  const numbers = phoneDigitRuns(match[2]).filter((digits) => !allowed.some((phone) => runMatchesPhone(digits, phone)));
+  return numbers.length > 0 ? match[1].toUpperCase().replace(/\s+/g, " ") : null;
 }
 
 /**
@@ -61,20 +90,38 @@ export function isReaction(body: string): boolean {
 
 const squash = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
 
+/** The app writes customers' numbers like this in every text that names one. */
+const DISPLAY_PHONE = /\(\d{3}\) \d{3}-\d{4}/;
+
 /**
- * The owner's text quotes or copies one of the texts we sent them, in any
- * language or reaction format (e.g. `Le gusta “Review request sent to …”`):
- * a quoted span of 10+ characters, or the whole text, found in a recent text
- * to the owner. Such texts may carry another customer's details.
+ * Quote marks in any locale: “…” "…" «…» „…“ „…” ”…” ‚…‘ ‹…› 「…」 『…』.
+ * \p{Pi} and \p{Pf} are the opening and closing quotes; „ ‚ 「 『 open too.
+ */
+const OPEN_QUOTE = String.raw`[\p{Pi}\p{Pf}"„‚「『]`;
+const CLOSE_QUOTE = String.raw`[\p{Pi}\p{Pf}"」』]`;
+const QUOTE_CHAR = String.raw`\p{Pi}\p{Pf}"„‚「『」』`;
+const QUOTED_SPAN = new RegExp(`${OPEN_QUOTE}([^${QUOTE_CHAR}]{10,})${CLOSE_QUOTE}`, "gu");
+const OPEN_TO_END = new RegExp(`${OPEN_QUOTE}([^${QUOTE_CHAR}]{10,})$`, "u");
+
+/**
+ * The owner's text quotes or copies one of the texts we sent them, whatever
+ * the language or reaction format (e.g. `Le gusta “Review request sent to …”`,
+ * `„Text from (912) …“ gefällt mir`): a quoted span of 10+ characters, or the
+ * whole text, found in a recent text to the owner. To count, the copied part
+ * must carry a customer's number as the app writes it, or be most of that
+ * text: the owner quoting a customer's own words back ("Confirming
+ * “123 Oak Street”") or a common phrase is a normal reply.
  */
 export function quotesRecentOwnerText(body: string, recentOwnerTexts: string[]): boolean {
   const sent = recentOwnerTexts.map(squash);
   const found = (fragment: string) => {
     const piece = squash(fragment).replace(/…$/, "").trim();
-    return piece.length >= 10 && sent.some((text) => text.includes(piece));
+    if (piece.length < 10) return false;
+    const marked = DISPLAY_PHONE.test(piece);
+    return sent.some((text) => text.includes(piece) && (marked || piece.length >= 0.8 * text.length));
   };
-  const quoted = [...body.matchAll(/[“"«]([^”"»]{10,})[”"»]/gu)].map((m) => m[1]);
-  const openQuote = /[“"«]([^”"»]{10,})$/u.exec(body.trim());
+  const quoted = [...body.matchAll(QUOTED_SPAN)].map((m) => m[1]);
+  const openQuote = OPEN_TO_END.exec(body.trim());
   if (openQuote) quoted.push(openQuote[1]);
   return quoted.some(found) || (squash(body).length >= 20 && found(body));
 }
