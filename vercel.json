@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "stalled-conversations": {
+      "schedule": "*/10 * * * *",
+      "path": "/api/cron/stalled-conversations",
+      "requestMethod": "GET"
+    }
+  }
+}

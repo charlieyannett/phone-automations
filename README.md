@@ -79,7 +79,9 @@ Off by default (`clients.ai_enabled`). When it's on, a customer's text (after a 
 - It replies in one or two short sentences, answers what it can from the client's `ai_profile`, and asks the profile's `questions` one at a time. It only states facts that are in the profile; prices, times and anything else it isn't sure of are left for the owner.
 - **The owner hears about every new conversation:** a heads-up on the assistant's first reply ("New text from (912) 555-1234: … The assistant is replying"), then a **summary at handoff**: `🔥 Seller lead: (912) 555-1234` plus one to three lines, and "Reply here to text them, or CALL to ring them now." Urgent texts are handed off at once and marked 🚨.
 - It hands off when it has the main details, when the customer asks for a person or is upset, after its 6th reply at most, or straight away if it's urgent.
-- **The owner takes over by replying** (the reply goes out from the business number, see "Texts in"). After a handoff or an owner reply the assistant stays quiet for that customer; their texts are forwarded. A customer who's been quiet for 7 days starts fresh.
+- **The owner takes over by replying** (the reply goes out from the business number, see "Texts in"), by `CALL`, or when the customer sends a photo. After that the assistant stays quiet for that customer and their texts are forwarded. A conversation with no texts either way for 7 days starts fresh with the assistant; `AI OFF <number>` never resets.
+- **If the customer stops replying before handoff**, a scheduled job (`vercel.json` → `stalled-conversations`, every 10 minutes) sends the owner `⏸ <label>: (912) 555-1234 (stopped replying)` with a summary after 30 quiet minutes, and hands the conversation over. Nothing is sent to the customer. The route needs `CRON_SECRET`.
+- **Overlapping texts:** if the customer sends two texts quickly, only the newest is answered (its turn sees both). The assistant re-checks STOP and owner takeover after Claude answers, and claims its turn with a compare-and-set write, so a reply never goes out after the owner has stepped in.
 - **Fails safe:** if Claude errors or takes longer than 10 s, the customer's text is forwarded to the owner as usual and a `system.error` (`stage` = `assistant`) is logged. STOP/START/HELP and opted-out customers never reach the assistant.
 - Uses `claude-opus-5-5` at low effort with structured output and Anthropic's server-side refusal fallback. Needs `ANTHROPIC_API_KEY`.
 - State is in `conversations` (one row per client + customer: `mode` = `ai` or `owner`, `ai_turns`, `summary`). Texts are logged as `sms.outbound` with `purpose` = `ai_reply` (to the customer) and `lead_summary` (to the owner).
@@ -105,7 +107,9 @@ update clients set ai_enabled = true, ai_profile = '{
 | `CALL` / `CALL 9125551234` | Your phone rings from the business number; press 1 and you're connected to the customer, who sees the business number |
 | `DONE 9125551234` | Sends that customer the review request |
 | `AI OFF` / `AI ON` | Turns the assistant off or on for the whole line |
-| `AI OFF 9125551234` / `AI ON 9125551234` | Keeps the assistant away from one customer, or hands them back to it |
+| `AI OFF 9125551234` / `AI ON 9125551234` | Keeps the assistant away from one customer for good, or hands them back to it |
+
+A command only counts when it's followed by nothing or just a phone number: "Done, see you 12/21 at 8:00" or "Call (912) 555-0187, ask for Sarah" are passed on to the customer as replies. Tapback reactions ("Liked “…”") are ignored, and a pasted copy of one of the app's own texts is never passed on.
 
 ## Local setup
 
@@ -124,6 +128,7 @@ Fill in `.env.local` (it is gitignored; never commit real secrets):
 | `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Twilio Console → Account Info (home page) |
 | `ANTHROPIC_API_KEY` | Claude Console (console.anthropic.com) → API keys. Only needed for the AI assistant |
+| `CRON_SECRET` | Any random string of 32+ characters. Vercel sends it to the scheduled stalled-conversation job |
 | `PUBLIC_BASE_URL` | Optional. Your ngrok URL locally; your production domain on Vercel if signature checks fail |
 
 **Database:** the schema is already applied to the Supabase project **Phone Automations** (`ehuzkynfvsoisxlidczv`, us-east-1). The file names in `supabase/migrations/` match that project's migration history. To set up a fresh project instead, run the files in order in the Supabase SQL editor, or with the Supabase CLI linked to that project:

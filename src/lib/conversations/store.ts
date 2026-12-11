@@ -148,3 +148,21 @@ export async function newerInboundExists(clientId: string, phone: string, messag
   }
   return (data?.length ?? 0) > 0;
 }
+
+/** Assistant conversations with no activity since `before`: the customer stopped replying before handoff. */
+export async function findStalledConversations(before: Date, limit: number): Promise<Conversation[]> {
+  const supabase = createSupabaseAdminClient();
+  const { data, error } = await supabase
+    .from("conversations")
+    .select(COLUMNS)
+    .eq("mode", "ai")
+    .gt("ai_turns", 0)
+    .lt("updated_at", before.toISOString())
+    .order("updated_at", { ascending: true })
+    .limit(limit);
+
+  if (error) {
+    throw new Error(`Stalled conversation lookup failed: ${error.message}`);
+  }
+  return (data ?? []).map(toConversation);
+}
