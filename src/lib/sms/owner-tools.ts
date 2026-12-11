@@ -5,6 +5,7 @@ import { formatPhoneForDisplay } from "@/lib/phone";
 
 import type { MessagingDeps } from "./messaging";
 import { makeTell, parseLeadingNumber, resolveTarget, takeOver } from "./owner-reply";
+import { commandArgument } from "./owner-text-guards";
 
 export type OwnerToolDeps = MessagingDeps & ConversationDeps;
 
@@ -17,13 +18,7 @@ type CommandContext = {
   publicBaseUrl?: string;
 };
 
-/** Empty or starts like a phone number: "Call me later" is a reply, not a command. */
-function commandArgument(rest: string): string | null {
-  const argument = rest.trim();
-  return argument === "" || /^[+(\d]/.test(argument) ? argument : null;
-}
-
-/** `CALL` or `CALL 912-555-1234`. */
+/** `CALL` or `CALL 912-555-1234`. "Call me later" or "Call 911 if it floods" are replies. */
 export function parseCallCommand(body: string): { argument: string } | null {
   const match = /^\s*call\b[\s:,-]*([\s\S]*)$/i.exec(body);
   const argument = match ? commandArgument(match[1]) : null;
@@ -33,7 +28,7 @@ export function parseCallCommand(body: string): { argument: string } | null {
 /** `AI ON`, `AI OFF`, `AI ON 912-555-1234`, `AI OFF 912-555-1234`. */
 export function parseAiCommand(body: string): { on: boolean; argument: string } | null {
   const match = /^\s*ai\s+(on|off)\b[\s:,-]*([\s\S]*)$/i.exec(body);
-  const argument = match ? commandArgument(match[2]) : null;
+  const argument = match ? commandArgument(match[2], { bareWithPunctuation: true }) : null;
   return argument === null || !match ? null : { on: match[1].toLowerCase() === "on", argument };
 }
 
@@ -145,9 +140,15 @@ export async function handleAiCommand(
             : `The assistant will answer ${shown}'s next text once it's on. Text AI ON to turn it on.`,
         );
       } else {
-        await takeOver(client, target.phone, deps);
+        const existing = await deps.getConversation(client.id, target.phone);
+        await deps.saveConversation({
+          client_id: client.id,
+          phone: target.phone,
+          mode: "off",
+          ai_turns: existing?.ai_turns ?? 0,
+        });
         result = "customer_off";
-        await tell(`The assistant won't reply to ${shown}. Their texts will come to you.`);
+        await tell(`The assistant won't reply to ${shown}. Their texts will come to you until you text AI ON ${target.phone.slice(2)}.`);
       }
     }
   }

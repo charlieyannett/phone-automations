@@ -3,6 +3,7 @@ import { formatPhoneForDisplay, isTextablePhone, normalizePhone } from "@/lib/ph
 import { getTemplate, renderTemplate, withOptOutFooter } from "@/lib/templates";
 
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
+import { commandArgument } from "./owner-text-guards";
 
 /** Don't send the same customer a review request more than once in this window. */
 export const REVIEW_REQUEST_COOLDOWN_HOURS = 30 * 24;
@@ -11,15 +12,13 @@ export type OwnerCommand = { name: "DONE"; argument: string };
 
 /**
  * `DONE 912-555-1234` (any case, optional colon or dash), or a bare `DONE`.
- * "Done, see you Tuesday" is not a command: it's a reply to a customer.
+ * "Done, see you Tuesday" or "Done, 12/21 between 8:00-10:00" are replies to
+ * a customer: only a bare phone number may follow (see commandArgument).
  */
 export function parseOwnerCommand(body: string | null | undefined): OwnerCommand | null {
   const match = /^\s*done\b[\s:,-]*([\s\S]*)$/i.exec(body ?? "");
-  if (!match) {
-    return null;
-  }
-  const argument = match[1].trim();
-  return argument === "" || /^[+(\d]/.test(argument) ? { name: "DONE", argument } : null;
+  const argument = match ? commandArgument(match[1]) : null;
+  return argument === null ? null : { name: "DONE", argument };
 }
 
 export type DoneResult =

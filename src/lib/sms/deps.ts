@@ -1,7 +1,13 @@
 import { askClaudeAssistant } from "@/lib/ai/claude";
 import { setAiEnabled } from "@/lib/clients/repository";
 import { addOptOut, isOptedOut, removeOptOut } from "@/lib/compliance/opt-outs";
-import { conversationHistory, getConversation, saveConversation } from "@/lib/conversations/store";
+import {
+  claimConversation,
+  conversationHistory,
+  getConversation,
+  newerInboundExists,
+  saveConversation,
+} from "@/lib/conversations/store";
 import { logEvent, recentThreads, wasTextedSince } from "@/lib/events/log";
 import { startCall } from "@/lib/twilio/calls";
 import { sendSms } from "@/lib/twilio/send-sms";
@@ -20,7 +26,9 @@ export const liveMessagingDeps: InboundDeps = {
   now: () => new Date(),
   getConversation,
   saveConversation,
+  claimConversation,
   conversationHistory,
+  newerInboundExists,
   askAssistant: askClaudeAssistant,
   startCall,
   setAiEnabled,

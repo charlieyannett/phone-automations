@@ -1,7 +1,7 @@
 import { vi } from "vitest";
 
 import type { AssistantDecision, TranscriptLine } from "@/lib/ai/assistant";
-import type { Conversation, ConversationUpdate } from "@/lib/conversations/types";
+import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "@/lib/conversations/types";
 import type { NewEvent } from "@/lib/events/types";
 import type { InboundDeps } from "@/lib/sms/assistant-flow";
 import type { SendSmsInput } from "@/lib/twilio/send-sms";
@@ -17,9 +17,6 @@ export const ASK_REPLY: AssistantDecision = {
   label: "",
 };
 
-/** The texts that count as the business talking to a customer. */
-const BUSINESS_PURPOSES = new Set(["missed_call_textback", "lead_reply", "ai_reply", "owner_reply", "help_reply"]);
-
 /**
  * In-memory deps for the text handlers: an opt-out set, an event log, a
  * sent-texts list, conversations, a fake assistant and a fake call starter.
@@ -31,6 +28,21 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
   const conversations = new Map<string, Conversation>();
   const calls: { to: string; from: string; url: string }[] = [];
   let aiEnabled: boolean | null = null;
+  let writes = 0;
+
+  /** Every write gets a new updated_at_raw, like the database trigger. */
+  const write = (update: ConversationUpdate) => {
+    const key = `${update.client_id}:${update.phone}`;
+    const previous = conversations.get(key);
+    writes += 1;
+    conversations.set(key, {
+      ...update,
+      summary: update.summary !== undefined ? update.summary : (previous?.summary ?? null),
+      handed_off_at: update.handed_off_at !== undefined ? update.handed_off_at : (previous?.handed_off_at ?? null),
+      updated_at: NOW,
+      updated_at_raw: `${NOW.toISOString()}#${writes}`,
+    });
+  };
 
   const deps: InboundDeps = {
     isOptedOut: vi.fn(async (clientId: string, phone: string) => optOuts.has(`${clientId}:${phone}`)),
@@ -71,14 +83,17 @@ export function makeMessagingDeps(overrides: Partial<InboundDeps> = {}) {
     now: () => NOW,
     getConversation: vi.fn(async (clientId: string, phone: string) => conversations.get(`${clientId}:${phone}`) ?? null),
     saveConversation: vi.fn(async (update: ConversationUpdate) => {
-      const key = `${update.client_id}:${update.phone}`;
-      const previous = conversations.get(key);
-      conversations.set(key, {
-        ...update,
-        summary: update.summary !== undefined ? update.summary : (previous?.summary ?? null),
-        handed_off_at: update.handed_off_at !== undefined ? update.handed_off_at : (previous?.handed_off_at ?? null),
-        updated_at: NOW,
-      });
+      write(update);
+    }),
+    claimConversation: vi.fn(async (update: ConversationUpdate, expectedUpdatedAt: string | null) => {
+      const current = conversations.get(`${update.client_id}:${update.phone}`);
+      if ((current?.updated_at_raw ?? null) !== expectedUpdatedAt) return false;
+      write(update);
+      return true;
+    }),
+    newerInboundExists: vi.fn(async (clientId: string, phone: string, messageSid: string) => {
+      const own = events.findIndex((e) => e.type === "sms.inbound" && e.twilio_sid === messageSid);
+      return own >= 0 && events.slice(own + 1).some((e) => e.type === "sms.inbound" && e.client_id === clientId && e.contact_phone === phone);
     }),
     conversationHistory: vi.fn(async (clientId: string, phone: string) =>
       events

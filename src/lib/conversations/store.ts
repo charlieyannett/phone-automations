@@ -1,32 +1,25 @@
 import type { TranscriptLine } from "@/lib/ai/assistant";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
-import type { Conversation, ConversationUpdate } from "./types";
+import { BUSINESS_PURPOSES, type Conversation, type ConversationUpdate } from "./types";
 
-export async function getConversation(clientId: string, phone: string): Promise<Conversation | null> {
-  const supabase = createSupabaseAdminClient();
-  const { data, error } = await supabase
-    .from("conversations")
-    .select("client_id, phone, mode, ai_turns, summary, handed_off_at, updated_at")
-    .eq("client_id", clientId)
-    .eq("phone", phone)
-    .maybeSingle();
+const UNIQUE_VIOLATION = "23505";
+const COLUMNS = "client_id, phone, mode, ai_turns, summary, handed_off_at, updated_at";
 
-  if (error) {
-    throw new Error(`Conversation lookup failed: ${error.message}`);
-  }
-  if (!data) {
-    return null;
-  }
+function toConversation(row: Record<string, unknown>): Conversation {
   return {
-    ...data,
-    handed_off_at: data.handed_off_at ? new Date(data.handed_off_at as string) : null,
-    updated_at: new Date(data.updated_at as string),
-  } as Conversation;
+    client_id: row.client_id as string,
+    phone: row.phone as string,
+    mode: row.mode as Conversation["mode"],
+    ai_turns: Number(row.ai_turns),
+    summary: (row.summary as string | null) ?? null,
+    handed_off_at: row.handed_off_at ? new Date(row.handed_off_at as string) : null,
+    updated_at: new Date(row.updated_at as string),
+    updated_at_raw: row.updated_at as string,
+  };
 }
 
-export async function saveConversation(update: ConversationUpdate): Promise<void> {
-  const supabase = createSupabaseAdminClient();
+function toRow(update: ConversationUpdate): Record<string, unknown> {
   const row: Record<string, unknown> = {
     client_id: update.client_id,
     phone: update.phone,
@@ -35,22 +28,55 @@ export async function saveConversation(update: ConversationUpdate): Promise<void
   };
   if (update.summary !== undefined) row.summary = update.summary;
   if (update.handed_off_at !== undefined) row.handed_off_at = update.handed_off_at?.toISOString() ?? null;
+  return row;
+}
 
-  const { error } = await supabase.from("conversations").upsert(row, { onConflict: "client_id,phone" });
+export async function getConversation(clientId: string, phone: string): Promise<Conversation | null> {
+  const supabase = createSupabaseAdminClient();
+  const { data, error } = await supabase
+    .from("conversations")
+    .select(COLUMNS)
+    .eq("client_id", clientId)
+    .eq("phone", phone)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Conversation lookup failed: ${error.message}`);
+  }
+  return data ? toConversation(data) : null;
+}
+
+export async function saveConversation(update: ConversationUpdate): Promise<void> {
+  const supabase = createSupabaseAdminClient();
+  const { error } = await supabase.from("conversations").upsert(toRow(update), { onConflict: "client_id,phone" });
   if (error) {
     throw new Error(`Saving conversation failed: ${error.message}`);
   }
 }
 
-/** Texts the business sent this customer that belong in the assistant's view of the conversation. */
-const BUSINESS_PURPOSES = new Set([
-  "missed_call_textback",
-  "lead_reply",
-  "ai_reply",
-  "owner_reply",
-  "help_reply",
-  "start_confirmation",
-]);
+export async function claimConversation(update: ConversationUpdate, expectedUpdatedAt: string | null): Promise<boolean> {
+  const supabase = createSupabaseAdminClient();
+
+  if (expectedUpdatedAt === null) {
+    // There was no row: only one webhook may create it.
+    const { error } = await supabase.from("conversations").insert(toRow(update));
+    if (!error) return true;
+    if (error.code === UNIQUE_VIOLATION) return false;
+    throw new Error(`Claiming conversation failed: ${error.message}`);
+  }
+
+  const { data, error } = await supabase
+    .from("conversations")
+    .update(toRow(update))
+    .eq("client_id", update.client_id)
+    .eq("phone", update.phone)
+    .eq("updated_at", expectedUpdatedAt)
+    .select("phone");
+  if (error) {
+    throw new Error(`Claiming conversation failed: ${error.message}`);
+  }
+  return (data?.length ?? 0) > 0;
+}
 
 export async function conversationHistory(clientId: string, phone: string, since: Date): Promise<TranscriptLine[]> {
   const supabase = createSupabaseAdminClient();
@@ -70,20 +96,55 @@ export async function conversationHistory(clientId: string, phone: string, since
 
   const lines: TranscriptLine[] = [];
   for (const row of [...(data ?? [])].reverse()) {
+    const metadata = (row.metadata as Record<string, unknown> | null) ?? {};
     const body = typeof row.body === "string" ? row.body.trim() : "";
-    if (!body) continue;
     if (row.type === "sms.inbound") {
-      lines.push({ from: "customer", text: body });
+      const media = Number(metadata.media_count ?? 0);
+      const note = media > 0 ? `[sent ${media === 1 ? "a photo" : `${media} photos`}]` : "";
+      const text = [body, note].filter(Boolean).join(" ");
+      if (text) lines.push({ from: "customer", text });
       continue;
     }
+    if (!body) continue;
     if (row.type === "lead.received") {
       lines.push({ from: "customer", text: `(Website form) ${body}` });
       continue;
     }
-    const purpose = (row.metadata as Record<string, unknown> | null)?.purpose;
-    if (row.status !== "failed" && typeof purpose === "string" && BUSINESS_PURPOSES.has(purpose)) {
+    if (row.status !== "failed" && typeof metadata.purpose === "string" && BUSINESS_PURPOSES.has(metadata.purpose)) {
       lines.push({ from: "business", text: body });
     }
   }
   return lines;
+}
+
+export async function newerInboundExists(clientId: string, phone: string, messageSid: string): Promise<boolean> {
+  const supabase = createSupabaseAdminClient();
+  const { data: own, error: ownError } = await supabase
+    .from("events")
+    .select("created_at")
+    .eq("client_id", clientId)
+    .eq("type", "sms.inbound")
+    .eq("twilio_sid", messageSid)
+    .order("created_at", { ascending: true })
+    .limit(1);
+  if (ownError) {
+    throw new Error(`Inbound lookup failed: ${ownError.message}`);
+  }
+  // If our own text wasn't logged we can't compare: assume nothing newer, so it still gets answered.
+  const ownAt = own?.[0]?.created_at as string | undefined;
+  if (!ownAt) return false;
+
+  const { data, error } = await supabase
+    .from("events")
+    .select("id")
+    .eq("client_id", clientId)
+    .eq("type", "sms.inbound")
+    .eq("contact_phone", phone)
+    .gt("created_at", ownAt)
+    .neq("twilio_sid", messageSid)
+    .limit(1);
+  if (error) {
+    throw new Error(`Inbound lookup failed: ${error.message}`);
+  }
+  return (data?.length ?? 0) > 0;
 }

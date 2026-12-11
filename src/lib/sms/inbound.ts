@@ -7,6 +7,7 @@ import { answerWithAssistant, type AssistantOutcome, type InboundDeps } from "./
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
 import { handleDoneCommand, parseOwnerCommand, type DoneResult } from "./owner-commands";
 import { handleOwnerReply, type OwnerReplyResult } from "./owner-reply";
+import { isReaction } from "./owner-text-guards";
 import {
   handleAiCommand,
   handleCallCommand,
@@ -41,6 +42,7 @@ export type InboundSmsResult =
   | { kind: "help"; replied: boolean }
   | { kind: "owner_command"; result: DoneResult }
   | { kind: "owner_reply"; result: OwnerReplyResult }
+  | { kind: "owner_reaction" }
   | { kind: "owner_call"; result: CallResult }
   | { kind: "owner_ai"; result: AiCommandResult }
   | { kind: "assistant"; result: Exclude<AssistantOutcome, "not_used"> }
@@ -100,6 +102,11 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps
   }
 
   if (from === normalizePhone(client.owner_cell)) {
+    // A tapback on one of our texts quotes it (possibly another customer's
+    // details). It's already logged as sms.inbound; never pass it on.
+    if (isReaction(body)) {
+      return { kind: "owner_reaction" };
+    }
     const command = parseOwnerCommand(body);
     if (command) {
       const result = await handleDoneCommand(
@@ -138,7 +145,7 @@ export async function handleInboundSms(req: InboundSmsRequest, deps: InboundDeps
 
   try {
     const outcome = await answerWithAssistant(
-      { client, from, body, messageSid, smsStatusCallbackUrl: req.smsStatusCallbackUrl },
+      { client, from, body, messageSid, mediaCount: req.mediaCount, smsStatusCallbackUrl: req.smsStatusCallbackUrl },
       deps,
     );
     if (outcome !== "not_used") {

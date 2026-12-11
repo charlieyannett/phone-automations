@@ -3,6 +3,7 @@ import type { ConversationDeps } from "@/lib/conversations/types";
 import { formatPhoneForDisplay, isTextablePhone, normalizePhone } from "@/lib/phone";
 
 import { hoursAgo, notifyOwner, sendAndLog, type MessagingDeps } from "./messaging";
+import { quotesOurMessage } from "./owner-text-guards";
 
 /** A plain reply goes to the most recent conversation in this window. */
 export const REPLY_WINDOW_HOURS = 72;
@@ -26,6 +27,7 @@ export function parseLeadingNumber(body: string): { number: string; message: str
 
 export type OwnerReplyResult =
   | "sent"
+  | "quoted"
   | "failed"
   | "invalid_number"
   | "no_recent_customer"
@@ -134,6 +136,15 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: OwnerDeps):
   const media = req.mediaCount ?? 0;
   const tell = makeTell(deps, client, req);
 
+  if (quotesOurMessage(req.body)) {
+    // A copy or forward of one of our texts: it may carry another customer's
+    // number and message, so it must never reach a customer.
+    await tell("That looks like a copy of one of my messages, so it wasn't sent to a customer. Type your reply instead.", {
+      reason: "quoted",
+    });
+    return "quoted";
+  }
+
   const target = await resolveTarget(client, req.body, deps, tell, REPLY_HINT);
   if (typeof target === "string") {
     return target;
@@ -188,11 +199,17 @@ export async function handleOwnerReply(req: OwnerReplyRequest, deps: OwnerDeps):
   return "sent";
 }
 
-/** The owner is now handling this customer: the assistant stays quiet for them. */
+/**
+ * The owner is now handling this customer: the assistant stays quiet for
+ * them. Always written, so the 7-day reset counts from the owner's latest
+ * reply or call. A customer set to AI OFF stays off.
+ */
 export async function takeOver(client: Client, phone: string, deps: OwnerDeps): Promise<void> {
   const existing = await deps.getConversation(client.id, phone);
-  if (existing?.mode === "owner") {
-    return;
-  }
-  await deps.saveConversation({ client_id: client.id, phone, mode: "owner", ai_turns: existing?.ai_turns ?? 0 });
+  await deps.saveConversation({
+    client_id: client.id,
+    phone,
+    mode: existing?.mode === "off" ? "off" : "owner",
+    ai_turns: existing?.ai_turns ?? 0,
+  });
 }
